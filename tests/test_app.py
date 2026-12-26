@@ -201,9 +201,27 @@ class ClubAppTests(unittest.TestCase):
         rewritten_root = self.client.get(
             "/api/index?__vercel_original_path=%2F",
             follow_redirects=True,
+            environ_overrides={"SCRIPT_NAME": "/api/index"},
         )
         self.assertEqual(rewritten_root.status_code, 200)
         self.assertIn(b"SIGN IN", rewritten_root.data)
+
+        query_path_favicon = self.client.get(
+            "/api/index?path=favicon.ico",
+            follow_redirects=True,
+        )
+        self.assertEqual(query_path_favicon.status_code, 200)
+        self.assertEqual(query_path_favicon.mimetype, "image/svg+xml")
+        query_path_favicon.close()
+
+        matched_path_favicon = self.client.get(
+            "/api/index",
+            headers={"X-Matched-Path": "/favicon.ico"},
+            follow_redirects=True,
+        )
+        self.assertEqual(matched_path_favicon.status_code, 200)
+        self.assertEqual(matched_path_favicon.mimetype, "image/svg+xml")
+        matched_path_favicon.close()
 
     def test_every_flask_route_matches_with_a_trailing_slash(self):
         adapter = site.app.url_map.bind("example.test")

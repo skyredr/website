@@ -18,13 +18,49 @@ class VercelRewritePathMiddleware:
             environ.get("QUERY_STRING", ""),
             keep_blank_values=True,
         )
-        original_path = None
         remaining_query_items = []
+        original_path = None
         for key, value in query_items:
             if key == "__vercel_original_path":
                 original_path = value
             else:
                 remaining_query_items.append((key, value))
+
+        function_prefix = "/api/index"
+        path_info = environ.get("PATH_INFO", "")
+        script_name = environ.get("SCRIPT_NAME", "")
+        combined_path = (
+            script_name.rstrip("/") + "/" + path_info.lstrip("/")
+            if script_name
+            else path_info
+        )
+
+        if original_path is None and (
+            combined_path.rstrip("/") == function_prefix
+            or combined_path.startswith(function_prefix + "/")
+        ):
+            fallback_path = next(
+                (value for key, value in query_items if key == "path"),
+                None,
+            )
+            if fallback_path is not None:
+                original_path = (
+                    fallback_path
+                    if fallback_path.startswith("/")
+                    else "/" + fallback_path
+                )
+                remaining_query_items = [
+                    (key, value)
+                    for key, value in remaining_query_items
+                    if key != "path"
+                ]
+            else:
+                matched_path = environ.get("HTTP_X_MATCHED_PATH", "").split("?", 1)[0]
+                if (
+                    matched_path.startswith("/")
+                    and matched_path.rstrip("/") != function_prefix
+                ):
+                    original_path = matched_path
 
         if original_path is not None:
             if not original_path.startswith("/") or "\x00" in original_path:
@@ -34,10 +70,13 @@ class VercelRewritePathMiddleware:
                 )
                 return [b"Invalid rewritten request path."]
             environ["PATH_INFO"] = original_path
+            environ["SCRIPT_NAME"] = ""
             environ["QUERY_STRING"] = urlencode(remaining_query_items)
+        elif script_name:
+            environ["PATH_INFO"] = combined_path
+            environ["SCRIPT_NAME"] = ""
 
         path_info = environ.get("PATH_INFO", "")
-        function_prefix = "/api/index"
         if path_info.rstrip("/") == function_prefix:
             environ["PATH_INFO"] = "/"
         elif path_info.startswith(function_prefix + "/"):
