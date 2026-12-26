@@ -49,7 +49,7 @@ class ClubAppTests(unittest.TestCase):
         else:
             environment["SECRET_KEY"] = secret_key
 
-        entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
+        entrypoint = Path(__file__).resolve().parents[1] / "app.py"
         command = "import runpy; runpy.run_path({!r})".format(str(entrypoint))
         return subprocess.run(
             [sys.executable, "-c", command],
@@ -62,7 +62,7 @@ class ClubAppTests(unittest.TestCase):
     def test_vercel_import_defers_database_initialization_until_database_use(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "club.db"
-            entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
+            entrypoint = Path(__file__).resolve().parents[1] / "app.py"
             command = (
                 "import runpy; from pathlib import Path; "
                 "app = runpy.run_path({entrypoint!r})['app']; "
