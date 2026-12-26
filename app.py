@@ -5,6 +5,7 @@ import secrets
 import smtplib
 import ssl
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -41,6 +42,8 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 USE_POSTGRES = bool(DATABASE_URL)
 DEFAULT_DATABASE = Path("/tmp/club.db") if ON_VERCEL else BASE_DIR / "club.db"
 DATABASE = Path(os.environ.get("CLUB_DATABASE") or DEFAULT_DATABASE)
+_DATABASE_INITIALIZATION_LOCK = threading.Lock()
+_initialized_database = None
 FOUNDER_EMAIL = (
     os.environ.get("FOUNDER_EMAIL", "skyred.aj@gmail.com").strip().casefold()
     or "skyred.aj@gmail.com"
@@ -63,9 +66,13 @@ FOUNDERS = (
     {"gamer_tag": "Saiyxn", "role": "CO-FOUNDER"},
 )
 
-app = Flask(__name__)
+app = Flask(
+    __name__,
+    static_folder=str(BASE_DIR / "static"),
+    template_folder=str(BASE_DIR / "templates"),
+)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
-secret_key = os.environ.get("SECRET_KEY")
+secret_key = os.environ.get("SECRET_KEY", "").strip()
 if ON_VERCEL and not secret_key:
     raise RuntimeError("SECRET_KEY must be configured in the Vercel project environment.")
 app.config["SECRET_KEY"] = secret_key or os.urandom(32)
@@ -122,7 +129,7 @@ class PostgresConnection:
 
 
 @contextmanager
-def get_db():
+def _get_db_connection():
     if USE_POSTGRES:
         if psycopg_module is None:
             raise RuntimeError("Install psycopg[binary] to use DATABASE_URL.")
@@ -145,6 +152,30 @@ def get_db():
             yield connection
     finally:
         connection.close()
+
+
+def _database_identity():
+    if USE_POSTGRES:
+        return ("postgres", DATABASE_URL)
+    return ("sqlite", str(DATABASE))
+
+
+def ensure_database_initialized():
+    global _initialized_database
+    database_identity = _database_identity()
+    if _initialized_database == database_identity:
+        return
+
+    with _DATABASE_INITIALIZATION_LOCK:
+        if _initialized_database != database_identity:
+            initialize_database()
+
+
+@contextmanager
+def get_db():
+    ensure_database_initialized()
+    with _get_db_connection() as connection:
+        yield connection
 
 
 def table_exists(connection, table_name):
@@ -179,6 +210,7 @@ def table_columns(connection, table_name):
 
 
 def initialize_database():
+    global _initialized_database
     if not USE_POSTGRES:
         DATABASE.parent.mkdir(parents=True, exist_ok=True)
     id_column = "BIGSERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
@@ -200,7 +232,7 @@ def initialize_database():
         if USE_POSTGRES
         else "TEXT NOT NULL COLLATE NOCASE"
     )
-    with get_db() as connection:
+    with _get_db_connection() as connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(
             f"""
@@ -516,6 +548,7 @@ def initialize_database():
                     for order, event in enumerate(EVENTS)
                 ],
             )
+    _initialized_database = _database_identity()
 
 
 def get_events():
@@ -1781,9 +1814,6 @@ def rsvp():
             )
             flash("RSVP saved. We'll see you there!", "success")
     return redirect(url_for("home", _anchor="events"))
-
-
-initialize_database()
 
 
 if __name__ == "__main__":
