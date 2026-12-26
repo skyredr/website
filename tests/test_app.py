@@ -35,7 +35,7 @@ class ClubAppTests(unittest.TestCase):
         site.DATABASE = self.original_database
         self.database_dir.cleanup()
 
-    def run_vercel_entrypoint(self, database_path, secret_key):
+    def run_vercel_entrypoint(self, database_path, secret_key, script=None):
         environment = os.environ.copy()
         environment.update(
             {
@@ -50,7 +50,7 @@ class ClubAppTests(unittest.TestCase):
             environment["SECRET_KEY"] = secret_key
 
         entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
-        command = "import runpy; runpy.run_path({!r})".format(str(entrypoint))
+        command = script or "import runpy; runpy.run_path({!r})".format(str(entrypoint))
         return subprocess.run(
             [sys.executable, "-c", command],
             capture_output=True,
@@ -102,19 +102,90 @@ class ClubAppTests(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_vercel_import_requires_nonblank_secret_key(self):
+    def test_vercel_import_uses_ephemeral_secret_when_secret_is_missing_or_blank(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "club.db"
+            entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
+            command = (
+                "import runpy; "
+                "app = runpy.run_path({!r})['app']; "
+                "assert len(app.config['SECRET_KEY']) == 32"
+            ).format(str(entrypoint))
+
             for secret_key in (None, "  "):
                 with self.subTest(secret_key=secret_key):
-                    result = self.run_vercel_entrypoint(database_path, secret_key)
+                    result = self.run_vercel_entrypoint(
+                        database_path,
+                        secret_key,
+                        script=command,
+                    )
 
-                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(
-                        "SECRET_KEY must be configured in the Vercel project environment.",
+                        "SECRET_KEY is missing; using an ephemeral key",
                         result.stderr,
                     )
                     self.assertFalse(database_path.exists())
+
+    def test_vercel_import_prefers_configured_secret_key(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database_path = Path(temporary_directory) / "club.db"
+            entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
+            command = (
+                "import runpy; "
+                "app = runpy.run_path({!r})['app']; "
+                "assert app.config['SECRET_KEY'] == 'configured-secret'"
+            ).format(str(entrypoint))
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "VERCEL": "1",
+                    "SECRET_KEY": "configured-secret",
+                    "DATABASE_URL": "",
+                    "CLUB_DATABASE": str(database_path),
+                }
+            )
+
+            result = subprocess.run(
+                [sys.executable, "-c", command],
+                capture_output=True,
+                cwd=tempfile.gettempdir(),
+                env=environment,
+                text=True,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("SECRET_KEY is missing", result.stderr)
+            self.assertFalse(database_path.exists())
+
+    def test_vercel_sqlite_default_uses_tmp_without_import_initialization(self):
+        entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
+        command = (
+            "import runpy, sys; from pathlib import Path; "
+            "runpy.run_path({!r}); "
+            "app = sys.modules['app']; "
+            "assert app.DATABASE == Path('/tmp/club.db'); "
+            "assert app._initialized_database is None"
+        ).format(str(entrypoint))
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "VERCEL": "1",
+                "SECRET_KEY": "test-secret",
+                "DATABASE_URL": "",
+                "CLUB_DATABASE": "",
+            }
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-c", command],
+            capture_output=True,
+            cwd=tempfile.gettempdir(),
+            env=environment,
+            text=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def csrf_token(self, path):
         response = self.client.get(path)

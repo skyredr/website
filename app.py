@@ -74,7 +74,10 @@ app = Flask(
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
 secret_key = os.environ.get("SECRET_KEY", "").strip()
 if ON_VERCEL and not secret_key:
-    raise RuntimeError("SECRET_KEY must be configured in the Vercel project environment.")
+    app.logger.warning(
+        "SECRET_KEY is missing; using an ephemeral key. Configure SECRET_KEY in "
+        "Vercel Environment Variables to keep sessions valid across cold starts."
+    )
 app.config["SECRET_KEY"] = secret_key or os.urandom(32)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
