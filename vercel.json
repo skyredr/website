@@ -1,8 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
-    "app.py": {
+    "api/index.py": {
       "includeFiles": "{templates,static}/**"
     }
-  }
+  },
+  "rewrites": [
+    {
+      "source": "/:path((?!api/index(?:/|$)|static(?:/|$)).*)",
+      "destination": "/api/index"
+    }
+  ]
 }

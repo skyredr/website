@@ -45,11 +45,11 @@ class ClubAppTests(unittest.TestCase):
             }
         )
         if secret_key is None:
-            environment.pop("SECRET_KEY", None)
+            environment["SECRET_KEY"] = ""
         else:
             environment["SECRET_KEY"] = secret_key
 
-        entrypoint = Path(__file__).resolve().parents[1] / "app.py"
+        entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
         command = "import runpy; runpy.run_path({!r})".format(str(entrypoint))
         return subprocess.run(
             [sys.executable, "-c", command],
@@ -62,11 +62,13 @@ class ClubAppTests(unittest.TestCase):
     def test_vercel_import_defers_database_initialization_until_database_use(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "club.db"
-            entrypoint = Path(__file__).resolve().parents[1] / "app.py"
+            entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
             command = (
                 "import runpy; from pathlib import Path; "
                 "app = runpy.run_path({entrypoint!r})['app']; "
                 "database = Path({database!r}); "
+                "assert Path(app.static_folder) == Path({static!r}); "
+                "assert Path(app.template_folder) == Path({templates!r}); "
                 "assert not database.exists(); "
                 "client = app.test_client(); "
                 "assert client.get('/healthz').status_code == 200; "
@@ -74,7 +76,12 @@ class ClubAppTests(unittest.TestCase):
                 "events = client.get('/api/events'); "
                 "assert events.status_code == 200; "
                 "assert len(events.json) == 3"
-            ).format(entrypoint=str(entrypoint), database=str(database_path))
+            ).format(
+                entrypoint=str(entrypoint),
+                database=str(database_path),
+                static=str(entrypoint.parents[1] / "static"),
+                templates=str(entrypoint.parents[1] / "templates"),
+            )
             environment = os.environ.copy()
             environment.update(
                 {
@@ -98,14 +105,16 @@ class ClubAppTests(unittest.TestCase):
     def test_vercel_import_requires_nonblank_secret_key(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "club.db"
-            result = self.run_vercel_entrypoint(database_path, "  ")
+            for secret_key in (None, "  "):
+                with self.subTest(secret_key=secret_key):
+                    result = self.run_vercel_entrypoint(database_path, secret_key)
 
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(
-                "SECRET_KEY must be configured in the Vercel project environment.",
-                result.stderr,
-            )
-            self.assertFalse(database_path.exists())
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(
+                        "SECRET_KEY must be configured in the Vercel project environment.",
+                        result.stderr,
+                    )
+                    self.assertFalse(database_path.exists())
 
     def csrf_token(self, path):
         response = self.client.get(path)
