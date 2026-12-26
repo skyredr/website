@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080a0d">
+  <meta name="description" content="Join Midnight Suki Society, a friendly Car Parking Multiplayer 2 club for cruises, meets, and mountain runs.">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>Midnight Suki Society — CPM2 Car Club</title>
+  <link rel="icon" type="image/jpeg" href="{{ url_for('static', filename='midnight-suki-logo.jpeg') }}">
+  <script src="{{ url_for('static', filename='theme.js') }}"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,500;0,600;0,700;1,500;1,600;1,700&family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  {% if founder_account %}
+    <script defer src="{{ url_for('static', filename='events.js') }}"></script>
+  {% endif %}
+  {% if member_account %}
+    <script defer src="{{ url_for('static', filename='applications.js') }}"></script>
+  {% endif %}
+</head>
+<body class="motorsport-site">
+  <header class="site-header">
+    <a class="brand" href="#" aria-label="Midnight Suki Society home">
+      <img class="brand-logo" src="{{ url_for('static', filename='midnight-suki-logo.jpeg') }}" alt="Midnight Suki Society">
+    </a>
+    <div class="account-nav">
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">DARK MODE</button>
+      {% if member_account %}
+        {% if founder_verification_required %}
+          <a class="founder-mode-badge" href="{{ url_for('founder_verification_page') }}">VERIFY FOUNDER EMAIL</a>
+        {% elif founder_account %}
+          <span class="founder-mode-badge">FOUNDER MODE</span>
+        {% endif %}
+        <span class="account-email">{{ member_account.email }}</span>
+        <form action="{{ url_for('account_logout') }}" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="header-join" type="submit">SIGN OUT</button>
+        </form>
+      {% else %}
+        <a class="account-signin" href="{{ url_for('account_login_page') }}">SIGN IN</a>
+        <a class="header-join" href="{{ url_for('account_signup_page') }}">SIGN UP <span>↗</span></a>
+      {% endif %}
+    </div>
+  </header>
+  <div class="club-subnav">
+    <a class="club-subnav-title" href="#about">MIDNIGHT SUKI SOCIETY <span>· CPM2 CLUB</span></a>
+    <nav aria-label="Club sections">
+      <a href="#about">ABOUT</a>
+      <a href="#crew">THE CREW</a>
+      <a href="#events">CALENDAR</a>
+      <a href="#join">JOIN / APPLY</a>
+    </nav>
+  </div>
+
+  <main>
+    <section class="hero">
+      <div class="hero-text">
+        <p class="eyebrow"><span class="live-dot"></span> CAR PARKING MULTIPLAYER 2 · EST. 2024</p>
+        <h1>MIDNIGHT<br><span>SUKI SOCIETY.</span></h1>
+        <p class="hero-copy">A crew for late-night drives, clean builds, and roads worth remembering. Wherever the map takes us, we roll together.</p>
+        <div class="hero-actions">
+          <a class="button button-lime" href="#join">JOIN THE CREW <span>↗</span></a>
+          <a class="text-link" href="#events">VIEW THE CALENDAR <span>↓</span></a>
+        </div>
+        <div class="hero-stats">
+          <div><strong>{{ crew_count }}</strong><span>CREW MEMBERS</span></div>
+          <div><strong>{{ events|length }}</strong><span>UPCOMING MEETS</span></div>
+          <div><strong>AFTER HOURS</strong><span>BUILT ON GOOD VIBES</span></div>
+        </div>
+      </div>
+      <div class="hero-art" role="img" aria-label="Original illustration of club cars racing across a night circuit">
+        <div class="track-glow"></div>
+        <div class="track-lights"></div>
+        <div class="track-barrier"></div>
+        <div class="road"></div>
+        <div class="car car-secondary">
+          <div class="car-glass"></div>
+          <div class="car-body"></div>
+          <div class="car-light"></div>
+          <div class="wheel wheel-one"></div>
+          <div class="wheel wheel-two"></div>
+        </div>
+        <div class="car car-main">
+          <div class="car-glass"></div>
+          <div class="car-body"></div>
+          <div class="car-light"></div>
+          <div class="wheel wheel-one"></div>
+          <div class="wheel wheel-two"></div>
+        </div>
+        <span class="art-caption">01 / NIGHT CIRCUIT</span>
+        <span class="art-coordinate">MIDNIGHT SUKI<br>DRIVER SOCIETY</span>
+      </div>
+      <div class="hero-bottom"><span>SCROLL TO EXPLORE</span><span class="scroll-line"></span><span>01 — 04</span></div>
+    </section>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <div class="flash-stack" aria-live="polite">
+          {% for category, message in messages %}
+            <p class="flash flash-{{ category }}">{{ message }}</p>
+          {% endfor %}
+        </div>
+      {% endif %}
+    {% endwith %}
+
+    <section class="about section-wrap" id="about">
+      <div class="section-kicker"><span>01</span> / WHO WE ARE</div>
+      <div class="about-layout">
+        <div class="about-story">
+          <h2>More than a lobby.<br><span>We are the crew.</span></h2>
+          <p>Midnight Suki Society is a player-run Car Parking Multiplayer 2 club for people who love the drive as much as the destination. Pull up in any build, meet the crew, and make the map yours.</p>
+          <div class="values">
+            <div><span>01</span><strong>RESPECT THE ROAD</strong></div>
+            <div><span>02</span><strong>BUILD YOUR WAY</strong></div>
+            <div><span>03</span><strong>LEAVE NO ONE BEHIND</strong></div>
+          </div>
+        </div>
+        <aside class="club-news" aria-label="Upcoming club events">
+          <div class="club-news-heading"><span>CLUB BULLETIN</span><strong>UP NEXT</strong></div>
+          {% for event in events[:3] %}
+            <a class="club-news-item" href="#events">
+              <span>{{ event.date }}</span>
+              <strong>{{ event.title }}</strong>
+              <small>{{ event.location }}</small>
+            </a>
+          {% endfor %}
+          <a class="club-news-more" href="#events">FULL MEETUP CALENDAR <span>↗</span></a>
+        </aside>
+      </div>
+    </section>
+
+    <section class="events section-wrap" id="events">
+      <div class="section-heading">
+        <div><div class="section-kicker"><span>02</span> / WHAT'S NEXT</div><h2>Meet us <span>out there.</span></h2></div>
+        <div class="events-heading-aside">
+          <p>Pick a night. Pick a car.<br>We’ll save you a spot.</p>
+          {% if founder_account %}
+            <button class="button button-lime event-add-button" type="button" data-event-add>+ ADD MEET / MONTAGE</button>
+          {% endif %}
+        </div>
+      </div>
+      <div class="event-grid">
+        {% for event in events %}
+          <article class="event-card">
+            <div class="event-card-top"><span class="event-tag">{{ event.tag }}</span><span class="event-date">{{ event.date }}</span></div>
+            <div class="event-icon" aria-hidden="true">{{ event.icon }}</div>
+            <h3>{{ event.title }}</h3>
+            <p class="event-location">⌖ &nbsp;{{ event.location }}</p>
+            <p class="event-description">{{ event.description }}</p>
+            {% if member_account %}
+              <form class="rsvp-form" action="{{ url_for('rsvp') }}" method="post">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="event_id" value="{{ event.id }}">
+                <button type="submit">RSVP <span>↗</span></button>
+              </form>
+            {% else %}
+              <p class="rsvp-login-required"><a href="{{ url_for('account_login_page') }}">SIGN IN TO RSVP ↗</a></p>
+            {% endif %}
+            <p class="rsvp-count">{{ rsvp_counts.get(event.id, 0) }} {% if rsvp_counts.get(event.id, 0) == 1 %}DRIVER{% else %}DRIVERS{% endif %} GOING</p>
+            {% if founder_account %}
+              <div class="event-admin-actions">
+                <button type="button" data-event-edit="{{ event.id }}">EDIT</button>
+                <button type="button" data-event-delete="{{ event.id }}">DELETE</button>
+              </div>
+            {% endif %}
+          </article>
+        {% endfor %}
+      </div>
+      {% if founder_account %}
+        <dialog class="event-editor" aria-labelledby="event-editor-title" id="event-editor">
+          <form id="event-editor-form">
+            <div class="event-editor-heading">
+              <h3 id="event-editor-title">Add Meet / Montage</h3>
+              <button class="event-editor-close" type="button" data-event-close aria-label="Close event editor">×</button>
+            </div>
+            <div class="event-editor-fields">
+              <label for="event-category">CATEGORY</label>
+              <select id="event-category" name="category" required>
+                {% for category in event_categories %}
+                  <option value="{{ category }}">{{ category }}</option>
+                {% endfor %}
+              </select>
+              <label for="event-icon">ICON</label>
+              <input id="event-icon" name="icon" maxlength="16" required>
+              <label for="event-day">DAY</label>
+              <select id="event-day" name="day" required>
+                <option>MON</option><option>TUE</option><option>WED</option><option>THU</option>
+                <option selected>FRI</option><option>SAT</option><option>SUN</option>
+              </select>
+              <label for="event-time">TIME</label>
+              <input id="event-time" name="time" type="time" required>
+              <label for="event-title">TITLE</label>
+              <input id="event-title" name="title" maxlength="100" required>
+              <label for="event-location">LOCATION / LOBBY</label>
+              <input id="event-location" name="location" maxlength="120" required>
+              <label for="event-description">DESCRIPTION</label>
+              <textarea id="event-description" name="description" maxlength="500" rows="4" required></textarea>
+            </div>
+            <p class="event-editor-error" data-event-error role="alert" hidden></p>
+            <div class="event-editor-actions">
+              <button class="event-editor-cancel" type="button" data-event-close>CANCEL</button>
+              <button class="button button-lime" type="submit">SAVE EVENT <span>↗</span></button>
+            </div>
+          </form>
+        </dialog>
+      {% endif %}
+    </section>
+
+    <section class="crew section-wrap" id="crew">
+      <div class="crew-copy">
+        <div class="section-kicker"><span>03</span> / YOUR PEOPLE</div>
+        <h2>Different builds.<br><span>Same wavelength.</span></h2>
+        <p>From stock sleepers to full custom builds, there’s room in the lineup for everyone.</p>
+        <a class="text-link" href="#join">MEET THE CREW <span>↓</span></a>
+      </div>
+      <div class="member-panel">
+        <div class="panel-top"><span>CREW ROSTER</span><span>{{ crew_count }} / OPEN INVITE</span></div>
+        {% for founder in founders %}
+          <div class="member-row founder-row">
+            <span class="member-avatar">{{ founder.gamer_tag[:1]|upper }}</span>
+            <span class="member-name">{{ founder.gamer_tag }}</span>
+            <span class="member-status"><i></i> {{ founder.role }}</span>
+          </div>
+        {% endfor %}
+        {% if members %}
+          {% for member in members %}
+            <div class="member-row">
+              <span class="member-avatar">{{ member.gamer_tag[:1]|upper }}</span>
+              <span class="member-name">{{ member.gamer_tag }}</span>
+              <span class="member-car">{{ member.favorite_car }}</span>
+              <span class="member-status"><i></i> ONLINE</span>
+            </div>
+          {% endfor %}
+        {% else %}
+          <div class="empty-roster"><span>✳</span><p>Be the next driver to join the lineup.</p></div>
+        {% endif %}
+        <a class="roster-link" href="#join">ADD YOUR NAME TO THE LIST <span>↗</span></a>
+      </div>
+    </section>
+
+    <section class="club-rules section-wrap" id="join" aria-labelledby="club-application-title">
+      <div class="section-heading club-rules-heading">
+        <div>
+          <div class="section-kicker"><span>04</span> / PULL UP <span>05</span> / CLUB APPLICATION</div>
+          <h2 id="club-application-title">Save a spot <span>in the lineup.</span></h2>
+          <p class="application-intro">Official Club Application &amp; Verification. Complete each section accurately. Use the in-game name format <code class="club-rule-code">MSS • Your Name</code>. Your details are emailed to the founder for private review; never upload or email ID photos.</p>
+        </div>
+      </div>
+      {% if member_account %}
+        <div class="application-profile">
+          <span>APPLYING AS</span>
+          <strong>{{ member_account.gamer_tag }}</strong>
+          <span>{{ member_account.favorite_car }} · {{ member_account.email }}</span>
+        </div>
+        <form class="application-form" action="{{ url_for('api_apply') }}" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="club-rules-grid">
+            <section class="club-rule-card application-card" aria-labelledby="application-requirements">
+              <span class="club-rule-badge">01 / REQUIREMENTS</span>
+              <h3 id="application-requirements">Basic &amp; Requirements Check</h3>
+              <label for="application-full-name">FULL NAME</label>
+              <input id="application-full-name" name="applicant_name" maxlength="100" autocomplete="name" required>
+              <label for="application-age">AGE</label>
+              <input id="application-age" name="age" type="number" min="16" step="1" inputmode="numeric" required>
+              <label class="application-consent">
+                <input name="active_player_agreed" type="checkbox" value="true" required>
+                <span>I am an active player and will participate in club meets and events.</span>
+              </label>
+              <label class="application-consent">
+                <input name="respectful_conduct_agreed" type="checkbox" value="true" required>
+                <span>I agree to be respectful and mature (no toxicity, trolling, or ramming).</span>
+              </label>
+              <label class="application-consent">
+                <input name="teamwork_agreed" type="checkbox" value="true" required>
+                <span>I will show good teamwork and follow the instructions of admins and hosts.</span>
+              </label>
+            </section>
+
+            <section class="club-rule-card application-card" aria-labelledby="application-profile">
+              <span class="club-rule-badge">02 / MEMBER PROFILE</span>
+              <h3 id="application-profile">New Member Profile</h3>
+              <label for="application-ign">IN-GAME NAME</label>
+              <input id="application-ign" name="in_game_name" value="MSS • {{ member_account.gamer_tag }}" maxlength="64" placeholder="MSS • Your Name" required>
+              <small class="application-hint">Use the required format: <code class="club-rule-code">MSS • Your Name</code></small>
+              <label for="application-gc">GC NICKNAME</label>
+              <input id="application-gc" name="gc_nickname" value="{{ member_account.gamer_tag }}" maxlength="80" required>
+              <label for="application-activity">FAVORITE ACTIVITY IN CPM2</label>
+              <select id="application-activity" name="favorite_activity" required>
+                <option value="" disabled selected>Choose your favorite</option>
+                {% for activity in preferred_activities %}
+                  <option value="{{ activity }}">{{ activity }}</option>
+                {% endfor %}
+              </select>
+              <label for="application-schedule">USUAL PLAY SCHEDULE</label>
+              <input id="application-schedule" name="play_schedule" maxlength="60" placeholder="e.g. Weekends, evenings (your timezone)" required>
+              <label for="application-notes">ANYTHING ELSE WE SHOULD KNOW? (OPTIONAL)</label>
+              <textarea id="application-notes" name="notes" maxlength="500" rows="3" placeholder="Up to 500 characters"></textarea>
+              <label class="application-consent">
+                <input name="group_chat_agreed" type="checkbox" value="true" required>
+                <span>I will interact in the group chat and get to know fellow members.</span>
+              </label>
+              <label class="application-consent">
+                <input name="main_account_confirmed" type="checkbox" value="true" required>
+                <span>I confirm this is my main account (no dump or alternate accounts).</span>
+              </label>
+            </section>
+
+            <section class="club-rule-card application-card" aria-labelledby="application-verification">
+              <span class="club-rule-badge">03 / VERIFICATION</span>
+              <h3 id="application-verification">Verification Details</h3>
+              <p class="club-rule-subtitle">Your Facebook profile must be real and accessible to admins for verification.</p>
+              <label for="application-facebook">REAL FACEBOOK PROFILE LINK</label>
+              <input id="application-facebook" name="facebook_profile_url" type="url" maxlength="2048" placeholder="https://www.facebook.com/your.profile" autocomplete="url" required>
+              <small class="application-hint">Must not be private or locked.</small>
+              <label for="application-phone">ACTIVE CONTACT NUMBER</label>
+              <input id="application-phone" name="contact_number" type="tel" maxlength="32" autocomplete="tel" required>
+              <small class="application-hint">For verification and emergency contact purposes only.</small>
+              <label for="application-id-type">VALID ID TYPE</label>
+              <select id="application-id-type" name="id_type" required>
+                <option value="" disabled selected>Choose ID type</option>
+                <option>School ID</option>
+                <option>Government ID</option>
+                <option>Other Valid ID</option>
+              </select>
+              <label class="application-consent">
+                <input name="id_agreed" type="checkbox" value="true" required>
+                <span>I confirm I have a valid ID and can present it privately to an admin for verification.</span>
+              </label>
+              <p class="club-rule-privacy">Do not upload ID photos or send them through this form or email. Verification is handled privately by admins.</p>
+            </section>
+
+            <section class="club-rule-card application-card application-final-card" aria-labelledby="application-agreement">
+              <span class="club-rule-badge">04 / FINAL AGREEMENT</span>
+              <h3 id="application-agreement">Official Club Rules &amp; Reminder</h3>
+              <p class="club-rule-subtitle">These rules help maintain a safe, respectful, and enjoyable community for everyone.</p>
+              <label class="application-consent">
+                <input name="final_reminder_agreed" type="checkbox" value="true" required>
+                <span>I understand that failing to follow club rules may result in a warning, suspension, or removal from the club.</span>
+              </label>
+              <p class="club-rule-privacy">Your application is saved before email delivery is attempted. Your details are shared with club admins for membership verification only.</p>
+            </section>
+          </div>
+          <p class="application-status" id="application-status" role="status" aria-live="polite" hidden></p>
+          <div class="application-submit">
+            <button class="button button-lime" type="submit">SEND CLUB APPLICATION <span>↗</span></button>
+            <small>Your answers are sent to the club's Gmail inbox. Don't include passwords or private account details.</small>
+          </div>
+        </form>
+      {% else %}
+        <div class="account-gate application-account-gate">
+          <p>Sign in with a player account to complete the application and RSVP to events.</p>
+          <a class="button button-lime" href="{{ url_for('account_signup_page') }}">CREATE PLAYER ACCOUNT <span>↗</span></a>
+          <a class="text-link" href="{{ url_for('account_login_page') }}">ALREADY HAVE AN ACCOUNT? SIGN IN</a>
+        </div>
+      {% endif %}
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-social">
+      <a class="social-icon-link" href="https://www.tiktok.com/@midnightsukisociety" target="_blank" rel="noopener noreferrer" aria-label="Midnight Suki Society on TikTok">
+        <img src="{{ url_for('static', filename='tiktok-logo.png') }}" alt="TikTok" width="30" height="30">
+      </a>
+      <a class="social-icon-link" href="https://www.facebook.com/profile.php?id=61597730552183" target="_blank" rel="noopener noreferrer" aria-label="Midnight Suki Society on Facebook">
+        <img src="{{ url_for('static', filename='facebook-logo.png') }}" alt="Facebook" width="30" height="30">
+      </a>
+    </div>
+    <div class="footer-bottom">
+      <p>© 2026 MIDNIGHT SUKI SOCIETY. ALL RIGHTS RESERVED.</p>
+      <span>UNOFFICIAL PLAYER CLUB · CPM2</span>
+    </div>
+  </footer>
+</body>
+</html>

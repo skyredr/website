@@ -1,0 +1,1790 @@
+import hashlib
+import os
+import re
+import secrets
+import smtplib
+import ssl
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from functools import wraps
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from dotenv import load_dotenv
+from flask import Flask, flash, g, jsonify, redirect, render_template, request, session, url_for
+from werkzeug.security import check_password_hash, generate_password_hash
+
+try:
+    import psycopg as psycopg_module
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg_module = None
+    dict_row = None
+
+if psycopg_module is None:
+    DATABASE_ERROR_TYPES = (sqlite3.Error,)
+    DATABASE_INTEGRITY_ERROR_TYPES = (sqlite3.IntegrityError,)
+else:
+    DATABASE_ERROR_TYPES = (sqlite3.Error, psycopg_module.Error)
+    DATABASE_INTEGRITY_ERROR_TYPES = (
+        sqlite3.IntegrityError,
+        psycopg_module.IntegrityError,
+    )
+
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+ON_VERCEL = os.environ.get("VERCEL") == "1"
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+USE_POSTGRES = bool(DATABASE_URL)
+DEFAULT_DATABASE = Path("/tmp/club.db") if ON_VERCEL else BASE_DIR / "club.db"
+DATABASE = Path(os.environ.get("CLUB_DATABASE") or DEFAULT_DATABASE)
+FOUNDER_EMAIL = (
+    os.environ.get("FOUNDER_EMAIL", "skyred.aj@gmail.com").strip().casefold()
+    or "skyred.aj@gmail.com"
+)
+SMTP_SENDER_EMAIL = (
+    os.environ.get("SMTP_SENDER_EMAIL", FOUNDER_EMAIL).strip() or FOUNDER_EMAIL
+)
+PASSWORD_MIN_LENGTH = 12
+APPLICATION_RATE_LIMIT = 3
+FOUNDER_VERIFICATION_TTL = timedelta(minutes=15)
+EVENT_CATEGORIES = ("CRUISE", "CAR MEET", "DRIVE", "MONTAGE")
+PREFERRED_ACTIVITIES = (
+    "Cruises",
+    "Car meets and showcases",
+    "Mountain and touge runs",
+    "All of these",
+)
+FOUNDERS = (
+    {"gamer_tag": "Skyred", "role": "FOUNDER"},
+    {"gamer_tag": "Saiyxn", "role": "CO-FOUNDER"},
+)
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+secret_key = os.environ.get("SECRET_KEY")
+if ON_VERCEL and not secret_key:
+    raise RuntimeError("SECRET_KEY must be configured in the Vercel project environment.")
+app.config["SECRET_KEY"] = secret_key or os.urandom(32)
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = ON_VERCEL
+
+EVENTS = [
+    {
+        "id": "night-cruise",
+        "date": "FRI · 20:30",
+        "title": "Midnight Mountain Run",
+        "location": "Akina Pass · Lobby 04",
+        "description": "A relaxed convoy up the pass. Bring a street build and a full tank.",
+        "tag": "CRUISE",
+        "icon": "↗",
+    },
+    {
+        "id": "meet-and-show",
+        "date": "SAT · 19:00",
+        "title": "Meet, Park & Show",
+        "location": "City Center · Lobby 12",
+        "description": "Park up, show off your latest build, and vote for the crowd favorite.",
+        "tag": "CAR MEET",
+        "icon": "✳",
+    },
+    {
+        "id": "touge-session",
+        "date": "SUN · 21:00",
+        "title": "Touge Practice Night",
+        "location": "West Mountain · Lobby 02",
+        "description": "Friendly practice runs with clean driving and good vibes only.",
+        "tag": "DRIVE",
+        "icon": "⌁",
+    },
+]
+
+
+class PostgresConnection:
+    def __init__(self, connection):
+        self._connection = connection
+
+    @staticmethod
+    def _adapt_query(query):
+        if query.strip().upper() == "BEGIN IMMEDIATE":
+            return "SELECT pg_advisory_xact_lock(719284610377)"
+        return query.replace("?", "%s")
+
+    def execute(self, query, parameters=()):
+        return self._connection.execute(self._adapt_query(query), parameters)
+
+    def executemany(self, query, parameters):
+        return self._connection.executemany(self._adapt_query(query), parameters)
+
+
+@contextmanager
+def get_db():
+    if USE_POSTGRES:
+        if psycopg_module is None:
+            raise RuntimeError("Install psycopg[binary] to use DATABASE_URL.")
+        connection = psycopg_module.connect(
+            DATABASE_URL,
+            row_factory=dict_row,
+            connect_timeout=5,
+        )
+        try:
+            with connection:
+                yield PostgresConnection(connection)
+        finally:
+            connection.close()
+        return
+
+    connection = sqlite3.connect(DATABASE, timeout=15)
+    connection.row_factory = sqlite3.Row
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+def table_exists(connection, table_name):
+    if USE_POSTGRES:
+        row = connection.execute(
+            """
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = current_schema() AND table_name = ?
+            """,
+            (table_name,),
+        ).fetchone()
+    else:
+        row = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+    return row is not None
+
+
+def table_columns(connection, table_name):
+    if USE_POSTGRES:
+        rows = connection.execute(
+            """
+            SELECT column_name AS name FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = ?
+            """,
+            (table_name,),
+        ).fetchall()
+    else:
+        rows = connection.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {row["name"] for row in rows}
+
+
+def initialize_database():
+    if not USE_POSTGRES:
+        DATABASE.parent.mkdir(parents=True, exist_ok=True)
+    id_column = "BIGSERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    timestamp_default = (
+        "CURRENT_TIMESTAMP::text" if USE_POSTGRES else "CURRENT_TIMESTAMP"
+    )
+    email_column = (
+        "TEXT NOT NULL UNIQUE"
+        if USE_POSTGRES
+        else "TEXT NOT NULL COLLATE NOCASE UNIQUE"
+    )
+    gamer_tag_column = (
+        "TEXT NOT NULL UNIQUE"
+        if USE_POSTGRES
+        else "TEXT NOT NULL COLLATE NOCASE UNIQUE"
+    )
+    gamer_tag_value_column = (
+        "TEXT NOT NULL"
+        if USE_POSTGRES
+        else "TEXT NOT NULL COLLATE NOCASE"
+    )
+    with get_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS users (
+                id {id_column},
+                user_email {email_column},
+                gamer_tag {gamer_tag_column},
+                go_to_ride TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                verification_token_hash TEXT UNIQUE,
+                verification_expires_at TEXT,
+                verification_sent_at TEXT,
+                verified_at TEXT,
+                created_at TEXT NOT NULL DEFAULT {timestamp_default}
+            )
+            """
+        )
+        account_columns = table_columns(connection, "users")
+        for column in (
+            "verification_token_hash",
+            "verification_expires_at",
+            "verification_sent_at",
+            "verified_at",
+        ):
+            if column not in account_columns:
+                connection.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        if table_exists(connection, "member_accounts"):
+            migration = connection.execute(
+                "SELECT 1 FROM app_metadata WHERE key = ?",
+                ("legacy_member_accounts_migrated_v1",),
+            ).fetchone()
+            if migration is None:
+                legacy_account_columns = table_columns(connection, "member_accounts")
+                for column in (
+                    "verification_token_hash",
+                    "verification_expires_at",
+                    "verification_sent_at",
+                    "verified_at",
+                ):
+                    if column not in legacy_account_columns:
+                        connection.execute(
+                            f"ALTER TABLE member_accounts ADD COLUMN {column} TEXT"
+                        )
+                connection.execute(
+                    """
+                    INSERT INTO users (
+                        id, user_email, gamer_tag, go_to_ride, password_hash,
+                        verification_token_hash, verification_expires_at,
+                        verification_sent_at, verified_at, created_at
+                    )
+                    SELECT id, email, gamer_tag, favorite_car, password_hash,
+                           verification_token_hash, verification_expires_at,
+                           verification_sent_at, verified_at, created_at
+                    FROM member_accounts
+                    WHERE TRUE
+                    ON CONFLICT DO NOTHING
+                    """
+                )
+                connection.execute(
+                    "INSERT INTO app_metadata (key, value) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                    ("legacy_member_accounts_migrated_v1", "1"),
+                )
+        verification_migration_key = (
+            f"founder_email_verification_v1:{FOUNDER_EMAIL}"
+        )
+        verification_migration = connection.execute(
+            "SELECT 1 FROM app_metadata WHERE key = ?",
+            (verification_migration_key,),
+        ).fetchone()
+        if verification_migration is None:
+            connection.execute(
+                """
+                UPDATE users
+                SET verification_token_hash = NULL,
+                    verification_expires_at = NULL,
+                    verification_sent_at = NULL,
+                    verified_at = NULL
+                WHERE LOWER(user_email) = LOWER(?)
+                """,
+                (FOUNDER_EMAIL,),
+            )
+            connection.execute(
+                "INSERT INTO app_metadata (key, value) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                (verification_migration_key, "1"),
+            )
+        connection.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS applications (
+                id {id_column},
+                account_id INTEGER NOT NULL,
+                applicant_name TEXT NOT NULL,
+                car_build TEXT NOT NULL,
+                applicant_email TEXT NOT NULL,
+                favorite_activity TEXT NOT NULL,
+                play_schedule TEXT NOT NULL,
+                notes TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                email_sent_at TEXT,
+                age INTEGER,
+                in_game_name TEXT,
+                gc_nickname TEXT,
+                active_player_agreed INTEGER,
+                respectful_conduct_agreed INTEGER,
+                teamwork_agreed INTEGER,
+                group_chat_agreed INTEGER,
+                main_account_confirmed INTEGER,
+                facebook_profile_url TEXT,
+                contact_number TEXT,
+                id_type TEXT,
+                id_agreed INTEGER,
+                final_reminder_agreed INTEGER,
+                agreement_timestamp TEXT,
+                account_gamer_tag TEXT,
+                go_to_ride TEXT
+            )
+            """
+        )
+        application_columns = table_columns(connection, "applications")
+        application_migrations = {
+            "age": "INTEGER",
+            "in_game_name": "TEXT",
+            "gc_nickname": "TEXT",
+            "active_player_agreed": "INTEGER",
+            "respectful_conduct_agreed": "INTEGER",
+            "teamwork_agreed": "INTEGER",
+            "group_chat_agreed": "INTEGER",
+            "main_account_confirmed": "INTEGER",
+            "facebook_profile_url": "TEXT",
+            "contact_number": "TEXT",
+            "id_type": "TEXT",
+            "id_agreed": "INTEGER",
+            "final_reminder_agreed": "INTEGER",
+            "agreement_timestamp": "TEXT",
+            "account_gamer_tag": "TEXT",
+            "go_to_ride": "TEXT",
+        }
+        for column, column_type in application_migrations.items():
+            if column not in application_columns:
+                connection.execute(
+                    f"ALTER TABLE applications ADD COLUMN {column} {column_type}"
+                )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_applications_account_created_at
+            ON applications(account_id, created_at)
+            """
+        )
+        connection.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS members (
+                id {id_column},
+                gamer_tag {gamer_tag_column},
+                favorite_car TEXT NOT NULL,
+                account_id INTEGER UNIQUE,
+                created_at TEXT NOT NULL DEFAULT {timestamp_default}
+            )
+            """
+        )
+        member_columns = table_columns(connection, "members")
+        if "account_id" not in member_columns:
+            connection.execute("ALTER TABLE members ADD COLUMN account_id INTEGER")
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_members_account_id
+            ON members(account_id)
+            WHERE account_id IS NOT NULL
+            """
+        )
+        connection.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS rsvps (
+                id {id_column},
+                event_id TEXT NOT NULL,
+                gamer_tag {gamer_tag_value_column},
+                created_at TEXT NOT NULL DEFAULT {timestamp_default},
+                UNIQUE(event_id, gamer_tag)
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY,
+                date TEXT NOT NULL,
+                title TEXT NOT NULL,
+                location TEXT NOT NULL,
+                description TEXT NOT NULL,
+                tag TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                icon TEXT NOT NULL DEFAULT '↗'
+            )
+            """
+        )
+        if table_exists(connection, "club_events"):
+            migration = connection.execute(
+                "SELECT 1 FROM app_metadata WHERE key = ?",
+                ("legacy_events_migrated_v1",),
+            ).fetchone()
+            if migration is None:
+                legacy_event_columns = table_columns(connection, "club_events")
+                if "icon" not in legacy_event_columns:
+                    connection.execute(
+                        "ALTER TABLE club_events ADD COLUMN icon TEXT NOT NULL DEFAULT '↗'"
+                    )
+                    connection.execute(
+                        "UPDATE club_events SET icon = '✳' WHERE id = 'meet-and-show'"
+                    )
+                    connection.execute(
+                        "UPDATE club_events SET icon = '⌁' WHERE id = 'touge-session'"
+                    )
+                legacy_events = connection.execute(
+                    """
+                    SELECT id, date, title, location, description, tag,
+                           sort_order, icon
+                    FROM club_events
+                    ORDER BY sort_order, id
+                    """
+                ).fetchall()
+                connection.executemany(
+                    """
+                    INSERT INTO events
+                        (id, date, title, location, description, tag, sort_order, icon)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    [
+                        (
+                            event["id"],
+                            event["date"],
+                            event["title"],
+                            event["location"],
+                            event["description"],
+                            event["tag"],
+                            event["sort_order"],
+                            event["icon"],
+                        )
+                        for event in legacy_events
+                    ],
+                )
+                connection.execute(
+                    "INSERT INTO app_metadata (key, value) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                    ("legacy_events_migrated_v1", "1"),
+                )
+        if table_exists(connection, "event_rsvps"):
+            migration = connection.execute(
+                "SELECT 1 FROM app_metadata WHERE key = ?",
+                ("legacy_rsvps_migrated_v1",),
+            ).fetchone()
+            if migration is None:
+                legacy_rsvps = connection.execute(
+                    "SELECT event_id, gamer_tag, created_at FROM event_rsvps"
+                ).fetchall()
+                connection.executemany(
+                    """
+                    INSERT INTO rsvps (event_id, gamer_tag, created_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    [
+                        (row["event_id"], row["gamer_tag"], row["created_at"])
+                        for row in legacy_rsvps
+                    ],
+                )
+                connection.execute(
+                    "INSERT INTO app_metadata (key, value) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                    ("legacy_rsvps_migrated_v1", "1"),
+                )
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(user_email))"
+        )
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_gamer_tag_lower ON users (LOWER(gamer_tag))"
+        )
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_members_gamer_tag_lower ON members (LOWER(gamer_tag))"
+        )
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_rsvps_event_gamer_lower ON rsvps (event_id, LOWER(gamer_tag))"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rsvps_event_id ON rsvps(event_id)"
+        )
+        event_count = connection.execute(
+            "SELECT COUNT(*) AS count FROM events"
+        ).fetchone()["count"]
+        if event_count == 0:
+            connection.executemany(
+                """
+                INSERT INTO events
+                    (id, date, title, location, description, tag, sort_order, icon)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                [
+                    (
+                        event["id"],
+                        event["date"],
+                        event["title"],
+                        event["location"],
+                        event["description"],
+                        event["tag"],
+                        order,
+                        event["icon"],
+                    )
+                    for order, event in enumerate(EVENTS)
+                ],
+            )
+
+
+def get_events():
+    with get_db() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, date, title, location, description, tag, icon, sort_order
+            FROM events
+            ORDER BY sort_order, id
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def clear_member_session():
+    for key in (
+        "member_account_id",
+        "member_email",
+        "user_email",
+        "gamer_tag",
+        "go_to_ride",
+        "is_founder",
+        "csrf_token",
+    ):
+        session.pop(key, None)
+
+
+def set_member_session(account):
+    session.clear()
+    sync_member_session(account)
+    session["csrf_token"] = secrets.token_urlsafe(32)
+
+
+def sync_member_session(account):
+    session["member_account_id"] = account["id"]
+    session["user_email"] = account["email"]
+    session["member_email"] = account["email"]
+    session["gamer_tag"] = account["gamer_tag"]
+    session["go_to_ride"] = account["favorite_car"]
+    session["is_founder"] = account["email"].casefold() == FOUNDER_EMAIL
+
+
+def member_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        account_id = session.get("member_account_id")
+        if account_id is None:
+            flash("Sign in with a player account to continue.", "error")
+            return redirect(url_for("account_login_page"))
+
+        with get_db() as connection:
+            account = connection.execute(
+                """
+                SELECT id, user_email AS email, gamer_tag,
+                       go_to_ride AS favorite_car, verified_at
+                FROM users
+                WHERE id = ?
+                """,
+                (account_id,),
+            ).fetchone()
+        if account is None:
+            clear_member_session()
+            flash("Please sign in with a player account to continue.", "error")
+            return redirect(url_for("account_login_page"))
+
+        sync_member_session(account)
+        g.member_account = account
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def founder_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        account_id = session.get("member_account_id")
+        if account_id is None:
+            return jsonify(error="Founder access required."), 403
+
+        with get_db() as connection:
+            account = connection.execute(
+                """
+                SELECT id, user_email AS email, gamer_tag,
+                       go_to_ride AS favorite_car, verified_at
+                FROM users
+                WHERE id = ?
+                """,
+                (account_id,),
+            ).fetchone()
+        if (
+            account is None
+            or account["email"].casefold() != FOUNDER_EMAIL
+            or account["verified_at"] is None
+        ):
+            return jsonify(error="Founder access required."), 403
+
+        sync_member_session(account)
+        g.member_account = account
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def api_member_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        account_id = session.get("member_account_id")
+        if account_id is None:
+            return jsonify(error="Please sign in before submitting an application."), 401
+
+        with get_db() as connection:
+            account = connection.execute(
+                """
+                SELECT id, user_email AS email, gamer_tag,
+                       go_to_ride AS favorite_car, verified_at
+                FROM users
+                WHERE id = ?
+                """,
+                (account_id,),
+            ).fetchone()
+        if account is None:
+            clear_member_session()
+            return jsonify(error="Your session expired. Please sign in again."), 401
+
+        sync_member_session(account)
+        g.member_account = account
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+
+
+
+def csrf_token():
+    token = session.get("csrf_token")
+    if token is None:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+    return token
+
+
+def valid_csrf_token():
+    token = request.form.get("csrf_token", "")
+    expected = session.get("csrf_token", "")
+    return bool(token and expected) and secrets.compare_digest(token, expected)
+
+
+def valid_api_csrf_token():
+    token = request.headers.get("X-CSRF-Token", "")
+    expected = session.get("csrf_token", "")
+    return bool(token and expected) and secrets.compare_digest(token, expected)
+
+
+def normalize_event_payload(payload):
+    if not isinstance(payload, dict):
+        return None, "A JSON event object is required."
+
+    category = payload.get("category")
+    icon = payload.get("icon")
+    day = payload.get("day")
+    event_time = payload.get("time")
+    title = payload.get("title")
+    location = payload.get("location")
+    description = payload.get("description")
+
+    if not all(
+        isinstance(value, str)
+        for value in (category, icon, day, event_time, title, location, description)
+    ):
+        return None, "Complete every event field."
+
+    category = category.strip().upper()
+    day = day.strip().upper()
+    icon = icon.strip()
+    event_time = event_time.strip()
+    title = title.strip()
+    location = location.strip()
+    description = description.strip()
+
+    if category not in EVENT_CATEGORIES:
+        return None, "Choose a supported event category."
+    if day not in ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"):
+        return None, "Choose a valid day."
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", event_time):
+        return None, "Enter a valid time in 24-hour HH:MM format."
+    if not icon or len(icon) > 16:
+        return None, "Enter an icon no longer than 16 characters."
+    if not title or len(title) > 100:
+        return None, "Enter a title of 1 to 100 characters."
+    if not location or len(location) > 120:
+        return None, "Enter a location of 1 to 120 characters."
+    if not description or len(description) > 500:
+        return None, "Enter a description of 1 to 500 characters."
+
+    return {
+        "tag": category,
+        "icon": icon,
+        "date": f"{day} · {event_time}",
+        "title": title,
+        "location": location,
+        "description": description,
+    }, None
+
+
+def api_event(event, going=0):
+    day, separator, event_time = event["date"].partition(" · ")
+    return {
+        "id": event["id"],
+        "category": event["tag"],
+        "icon": event["icon"],
+        "day": day if separator else "",
+        "time": event_time if separator else "",
+        "date": event["date"],
+        "title": event["title"],
+        "location": event["location"],
+        "description": event["description"],
+        "going": going,
+    }
+
+
+def valid_email(email):
+    return bool(
+        len(email) <= 254
+        and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
+    )
+
+
+def issue_founder_verification(connection, account_id):
+    verification_code = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    connection.execute(
+        """
+        UPDATE users
+        SET verification_token_hash = ?,
+            verification_expires_at = ?,
+            verification_sent_at = ?
+        WHERE id = ?
+        """,
+        (
+            hashlib.sha256(verification_code.encode("utf-8")).hexdigest(),
+            (now + FOUNDER_VERIFICATION_TTL).strftime("%Y-%m-%d %H:%M:%S"),
+            now.strftime("%Y-%m-%d %H:%M:%S"),
+            account_id,
+        ),
+    )
+    return verification_code
+
+
+def normalize_application_payload(payload, account):
+    if not isinstance(payload, dict):
+        return None, "Submit the application as JSON."
+
+    text_fields = (
+        "applicant_name",
+        "in_game_name",
+        "gc_nickname",
+        "favorite_activity",
+        "play_schedule",
+        "facebook_profile_url",
+        "contact_number",
+        "id_type",
+    )
+    values = {}
+    for field in text_fields:
+        value = payload.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return None, "Please complete every required application field."
+        values[field] = value.strip()
+
+    notes = payload.get("notes", "")
+    if notes is None:
+        notes = ""
+    if not isinstance(notes, str):
+        return None, "Notes must be text."
+    values["notes"] = notes.strip()
+
+    age_value = payload.get("age")
+    if isinstance(age_value, bool):
+        return None, "Enter your age as a whole number."
+    if isinstance(age_value, int):
+        age = age_value
+    elif isinstance(age_value, str) and re.fullmatch(r"\d{1,3}", age_value.strip()):
+        age = int(age_value.strip())
+    else:
+        return None, "Enter your age as a whole number."
+    if age < 16:
+        return None, "Applicants must be at least 16 years old."
+
+    checkbox_fields = (
+        "active_player_agreed",
+        "respectful_conduct_agreed",
+        "teamwork_agreed",
+        "group_chat_agreed",
+        "main_account_confirmed",
+        "id_agreed",
+        "final_reminder_agreed",
+    )
+    if any(
+        payload.get(field) is not True and payload.get(field) != "true"
+        for field in checkbox_fields
+    ):
+        return None, "Please confirm every required agreement before submitting."
+
+    if not valid_email(account["email"]):
+        return None, "Your signed-in email is invalid. Sign in again to continue."
+    if len(values["applicant_name"]) > 100:
+        return None, "Full name must be 100 characters or fewer."
+    if (
+        len(values["in_game_name"]) > 64
+        or not values["in_game_name"].startswith("MSS • ")
+        or not values["in_game_name"][6:].strip()
+    ):
+        return None, "In-game name must use the format MSS • Your Name."
+    if len(values["gc_nickname"]) > 80:
+        return None, "GC nickname must be 80 characters or fewer."
+    if values["favorite_activity"] not in PREFERRED_ACTIVITIES:
+        return None, "Choose one of the listed favorite activities."
+    if len(values["play_schedule"]) > 60:
+        return None, "Play schedule must be 60 characters or fewer."
+    if len(values["facebook_profile_url"]) > 2048:
+        return None, "Facebook profile link must be 2048 characters or fewer."
+    if len(values["contact_number"]) > 32:
+        return None, "Contact number must be 32 characters or fewer."
+    if values["id_type"] not in ("School ID", "Government ID", "Other Valid ID"):
+        return None, "Choose a valid ID type."
+    if len(values["notes"]) > 500:
+        return None, "Notes must be 500 characters or fewer."
+
+    single_line_fields = (
+        "applicant_name",
+        "in_game_name",
+        "gc_nickname",
+        "play_schedule",
+        "facebook_profile_url",
+        "contact_number",
+    )
+    if any(
+        ord(character) < 32 or ord(character) == 127
+        for field in single_line_fields
+        for character in values[field]
+    ):
+        return None, "Remove line breaks and control characters from the fields."
+
+    try:
+        facebook_url = urlsplit(values["facebook_profile_url"])
+        facebook_host = (facebook_url.hostname or "").casefold()
+        facebook_port = facebook_url.port
+    except ValueError:
+        return None, "Enter a valid Facebook profile link."
+    if (
+        facebook_url.scheme.casefold() != "https"
+        or facebook_host not in {"facebook.com", "www.facebook.com", "m.facebook.com"}
+        or facebook_port not in (None, 443)
+        or (facebook_url.path in ("", "/") and not facebook_url.query)
+        or facebook_url.username
+        or facebook_url.password
+    ):
+        return None, "Enter a valid HTTPS Facebook profile link."
+
+    contact_number = values["contact_number"]
+    contact_digits = re.sub(r"\D", "", contact_number)
+    if (
+        not re.fullmatch(r"[+0-9().\-\s]+", contact_number)
+        or not 7 <= len(contact_digits) <= 15
+        or contact_number.count("+") > 1
+        or ("+" in contact_number and not contact_number.startswith("+"))
+    ):
+        return None, "Enter a valid contact number, including its country code if needed."
+
+    values["age"] = age
+    values["applicant_email"] = account["email"]
+    values["gamer_tag"] = account["gamer_tag"]
+    values["go_to_ride"] = account["favorite_car"]
+    for field in checkbox_fields:
+        values[field] = True
+    return values, None
+
+
+def gmail_app_password():
+    password = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "")
+    if not password:
+        raise RuntimeError("GMAIL_APP_PASSWORD is not configured.")
+    return password
+
+
+def send_gmail_message(message: EmailMessage) -> None:
+    if not valid_email(FOUNDER_EMAIL) or not valid_email(SMTP_SENDER_EMAIL):
+        raise RuntimeError("Founder or SMTP sender email is not configured correctly.")
+    password = gmail_app_password()
+    with smtplib.SMTP_SSL(
+        "smtp.gmail.com",
+        465,
+        timeout=15,
+        context=ssl.create_default_context(),
+    ) as smtp:
+        smtp.login(SMTP_SENDER_EMAIL, password)
+        smtp.send_message(message)
+
+
+def send_signup_email(
+    signup_email: str,
+    gamer_tag: str,
+    favorite_car: str,
+    verification_code: str | None = None,
+) -> None:
+    message = EmailMessage()
+    message["Subject"] = "New player account - Midnight Suki Society"
+    message["From"] = SMTP_SENDER_EMAIL
+    message["To"] = FOUNDER_EMAIL
+    message["Reply-To"] = signup_email
+    body = [
+        "A new player account was created for Midnight Suki Society.",
+        "",
+        f"Email: {signup_email}",
+        f"Gamer tag: {gamer_tag}",
+        f"Go-to ride: {favorite_car}",
+    ]
+    if verification_code:
+        body.extend(
+            (
+                "",
+                "Founder email verification code (expires in 15 minutes):",
+                verification_code,
+            )
+        )
+    message.set_content("\n".join(body))
+
+    send_gmail_message(message)
+
+
+def send_founder_verification_email(verification_code: str) -> None:
+    message = EmailMessage()
+    message["Subject"] = "Founder email verification - Midnight Suki Society"
+    message["From"] = SMTP_SENDER_EMAIL
+    message["To"] = FOUNDER_EMAIL
+    message.set_content(
+        "\n".join(
+            (
+                "Use this one-time code to verify the founder email for Midnight Suki Society:",
+                "",
+                verification_code,
+                "",
+                "The code expires in 15 minutes. If you did not request it, ignore this email.",
+            )
+        )
+    )
+    send_gmail_message(message)
+
+
+def send_application_email(application: dict) -> None:
+    message = EmailMessage()
+    message["Subject"] = (
+        f"[MSS Club Application] {application['in_game_name']} — "
+        f"{application['go_to_ride']} (Age {application['age']})"
+    )
+    message["From"] = SMTP_SENDER_EMAIL
+    message["To"] = FOUNDER_EMAIL
+    message["Reply-To"] = application["applicant_email"]
+    message.set_content(
+        "\n".join(
+            (
+                "OFFICIAL CLUB APPLICATION",
+                "",
+                "PLAYER ACCOUNT",
+                f"Email: {application['applicant_email']}",
+                f"CPM2 Gamer Tag: {application['gamer_tag']}",
+                f"Go-To Ride: {application['go_to_ride']}",
+                "",
+                "REQUIREMENTS",
+                f"Full Name: {application['applicant_name']}",
+                f"Age: {application['age']}",
+                "Active player and participates in meets/events: "
+                f"{'Yes' if application['active_player_agreed'] else 'No'}",
+                "Respectful conduct agreement: "
+                f"{'Yes' if application['respectful_conduct_agreed'] else 'No'}",
+                "Teamwork and admin/host instructions agreement: "
+                f"{'Yes' if application['teamwork_agreed'] else 'No'}",
+                "",
+                "MEMBER PROFILE",
+                f"In-Game Name: {application['in_game_name']}",
+                f"GC Nickname: {application['gc_nickname']}",
+                f"Favorite Activity: {application['favorite_activity']}",
+                f"Usual Play Schedule: {application['play_schedule']}",
+                f"Anything Else: {application['notes'] or 'None provided'}",
+                "Group chat participation agreement: "
+                f"{'Yes' if application['group_chat_agreed'] else 'No'}",
+                "Main account confirmation: "
+                f"{'Yes' if application['main_account_confirmed'] else 'No'}",
+                "",
+                "VERIFICATION DETAILS",
+                f"Facebook Profile: {application['facebook_profile_url']}",
+                f"Contact Number: {application['contact_number']}",
+                f"Valid ID Type: {application['id_type']}",
+                "Can present ID privately to an admin: "
+                f"{'Yes' if application['id_agreed'] else 'No'}",
+                "No ID photos were submitted through this form.",
+                "",
+                "AGREEMENT TIMESTAMP",
+                "Understands rule violations may result in warning, suspension, or removal: "
+                f"{'Yes' if application['final_reminder_agreed'] else 'No'}",
+                f"Agreed at (UTC): {application['agreement_timestamp']}",
+            )
+        )
+    )
+
+    send_gmail_message(message)
+
+
+@app.post("/api/apply")
+@api_member_required
+def api_apply():
+    if not valid_api_csrf_token():
+        return jsonify(error="Your form session expired. Reload the page and try again."), 403
+
+    account = {
+        "id": g.member_account["id"],
+        "email": session.get("user_email", ""),
+        "gamer_tag": session.get("gamer_tag", ""),
+        "favorite_car": session.get("go_to_ride", ""),
+    }
+    application, error = normalize_application_payload(
+        request.get_json(silent=True),
+        account,
+    )
+    if error is not None or application is None:
+        return jsonify(error=error or "Please complete every application field."), 400
+
+    now = datetime.now(timezone.utc)
+    application["created_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+    application["agreement_timestamp"] = now.strftime("%Y-%m-%d %H:%M:%S UTC")
+    application["car_build"] = application["go_to_ride"]
+    account_id = g.member_account["id"]
+    try:
+        with get_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing_member = connection.execute(
+                "SELECT 1 FROM members WHERE gamer_tag = ? OR account_id = ?",
+                (application["in_game_name"], account_id),
+            ).fetchone()
+            if existing_member:
+                return jsonify(
+                    error="Your account is already on the crew roster."
+                ), 409
+            recent_submissions = connection.execute(
+                """
+                SELECT COUNT(*) AS count
+                FROM applications
+                WHERE account_id = ? AND created_at >= ?
+                """,
+                (
+                    account_id,
+                    (datetime.now(timezone.utc) - timedelta(hours=1)).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    ),
+                ),
+            ).fetchone()["count"]
+            if recent_submissions >= APPLICATION_RATE_LIMIT:
+                return jsonify(
+                    error="You have submitted several applications recently. Please try again later."
+                ), 429
+            cursor = connection.execute(
+                """
+                INSERT INTO applications (
+                    account_id, applicant_name, car_build, applicant_email,
+                    favorite_activity, play_schedule, notes, created_at,
+                    age, in_game_name, gc_nickname, active_player_agreed,
+                    respectful_conduct_agreed, teamwork_agreed, group_chat_agreed,
+                    main_account_confirmed, facebook_profile_url, contact_number,
+                    id_type, id_agreed, final_reminder_agreed, agreement_timestamp,
+                    account_gamer_tag, go_to_ride
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING id
+                """,
+                (
+                    account_id,
+                    application["applicant_name"],
+                    application["car_build"],
+                    application["applicant_email"],
+                    application["favorite_activity"],
+                    application["play_schedule"],
+                    application["notes"],
+                    application["created_at"],
+                    application["age"],
+                    application["in_game_name"],
+                    application["gc_nickname"],
+                    int(application["active_player_agreed"]),
+                    int(application["respectful_conduct_agreed"]),
+                    int(application["teamwork_agreed"]),
+                    int(application["group_chat_agreed"]),
+                    int(application["main_account_confirmed"]),
+                    application["facebook_profile_url"],
+                    application["contact_number"],
+                    application["id_type"],
+                    int(application["id_agreed"]),
+                    int(application["final_reminder_agreed"]),
+                    application["agreement_timestamp"],
+                    application["gamer_tag"],
+                    application["go_to_ride"],
+                ),
+            )
+            application_id = cursor.fetchone()["id"]
+    except DATABASE_ERROR_TYPES:
+        app.logger.exception("Unable to save a club application.")
+        return jsonify(error="We couldn't save your application. Please try again later."), 500
+
+    application["id"] = application_id
+    email_sent = False
+    try:
+        send_application_email(application)
+        email_sent = True
+    except RuntimeError:
+        app.logger.error(
+            "Application %s was saved, but email configuration is unavailable.",
+            application_id,
+        )
+    except (OSError, smtplib.SMTPException):
+        app.logger.exception(
+            "Application %s was saved, but the founder email could not be sent.",
+            application_id,
+        )
+
+    if email_sent:
+        try:
+            with get_db() as connection:
+                connection.execute(
+                    "UPDATE applications SET email_sent_at = ? WHERE id = ?",
+                    (
+                        datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                        application_id,
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO members (gamer_tag, favorite_car, account_id)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (
+                        application["in_game_name"],
+                        application["go_to_ride"],
+                        account_id,
+                    ),
+                )
+        except DATABASE_ERROR_TYPES:
+            app.logger.exception(
+                "Application %s was emailed, but its delivery status could not be saved.",
+                application_id,
+            )
+            return jsonify(
+                error="Your application was emailed, but we couldn't update its status. Please contact the club."
+            ), 500
+
+    if email_sent:
+        message = "Your application was sent to the club. Thanks for applying!"
+    else:
+        return jsonify(
+            error=(
+                "Your application was saved, but we couldn't email it right now. "
+                "Please try again later or contact the club."
+            ),
+            saved=True,
+            email_sent=False,
+        ), 500
+    return jsonify(message=message, email_sent=email_sent), 200
+
+
+@app.get("/")
+def auth_home():
+    return redirect(url_for("home"))
+
+
+@app.get("/healthz")
+def health_check():
+    with get_db() as connection:
+        connection.execute("SELECT 1")
+    return {"status": "ok"}
+
+
+@app.get("/api/events")
+def api_events():
+    with get_db() as connection:
+        rsvp_rows = connection.execute(
+            """
+            SELECT event_id, COUNT(*) AS count
+            FROM rsvps
+            GROUP BY event_id
+            """
+        ).fetchall()
+    rsvp_counts = {row["event_id"]: row["count"] for row in rsvp_rows}
+    return jsonify(
+        [api_event(event, rsvp_counts.get(event["id"], 0)) for event in get_events()]
+    )
+
+
+@app.post("/api/events")
+@founder_required
+def api_create_event():
+    if not valid_api_csrf_token():
+        return jsonify(error="Invalid or missing CSRF token."), 403
+    event, error = normalize_event_payload(request.get_json(silent=True))
+    if error:
+        return jsonify(error=error), 400
+
+    event_id = secrets.token_hex(12)
+    with get_db() as connection:
+        sort_order = connection.execute(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 AS sort_order FROM events"
+        ).fetchone()["sort_order"]
+        connection.execute(
+            """
+            INSERT INTO events
+                (id, date, title, location, description, tag, sort_order, icon)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_id,
+                event["date"],
+                event["title"],
+                event["location"],
+                event["description"],
+                event["tag"],
+                sort_order,
+                event["icon"],
+            ),
+        )
+    return jsonify(api_event({"id": event_id, **event, "sort_order": sort_order})), 201
+
+
+@app.put("/api/events/<event_id>")
+@founder_required
+def api_update_event(event_id):
+    if not valid_api_csrf_token():
+        return jsonify(error="Invalid or missing CSRF token."), 403
+    event, error = normalize_event_payload(request.get_json(silent=True))
+    if error:
+        return jsonify(error=error), 400
+
+    with get_db() as connection:
+        existing = connection.execute(
+            "SELECT id, sort_order FROM events WHERE id = ?",
+            (event_id,),
+        ).fetchone()
+        if existing is None:
+            return jsonify(error="Event not found."), 404
+        connection.execute(
+            """
+            UPDATE events
+            SET date = ?, title = ?, location = ?, description = ?, tag = ?, icon = ?
+            WHERE id = ?
+            """,
+            (
+                event["date"],
+                event["title"],
+                event["location"],
+                event["description"],
+                event["tag"],
+                event["icon"],
+                event_id,
+            ),
+        )
+    return jsonify(api_event({"id": event_id, **event, "sort_order": existing["sort_order"]}))
+
+
+@app.delete("/api/events/<event_id>")
+@founder_required
+def api_delete_event(event_id):
+    if not valid_api_csrf_token():
+        return jsonify(error="Invalid or missing CSRF token."), 403
+    with get_db() as connection:
+        existing = connection.execute(
+            "SELECT id FROM events WHERE id = ?",
+            (event_id,),
+        ).fetchone()
+        if existing is None:
+            return jsonify(error="Event not found."), 404
+        connection.execute("DELETE FROM rsvps WHERE event_id = ?", (event_id,))
+        connection.execute("DELETE FROM events WHERE id = ?", (event_id,))
+    return "", 204
+
+
+@app.get("/club")
+def home():
+    with get_db() as connection:
+        members = connection.execute(
+            "SELECT gamer_tag, favorite_car FROM members ORDER BY id DESC LIMIT 6"
+        ).fetchall()
+        member_count = connection.execute(
+            "SELECT COUNT(*) AS count FROM members"
+        ).fetchone()["count"]
+        rsvp_rows = connection.execute(
+            """
+            SELECT event_id, COUNT(*) AS count
+            FROM rsvps
+            GROUP BY event_id
+            """
+        ).fetchall()
+        account_id = session.get("member_account_id")
+        member_account = None
+        if account_id is not None:
+            row = connection.execute(
+                """
+                SELECT id, user_email AS email, gamer_tag,
+                       go_to_ride AS favorite_car, verified_at
+                FROM users
+                WHERE id = ?
+                """,
+                (account_id,),
+            ).fetchone()
+            if row:
+                member_account = dict(row)
+                sync_member_session(row)
+            else:
+                clear_member_session()
+
+    rsvp_counts = {row["event_id"]: row["count"] for row in rsvp_rows}
+    founder_account = bool(
+        member_account
+        and member_account["email"].casefold() == FOUNDER_EMAIL
+        and member_account["verified_at"] is not None
+    )
+    founder_verification_required = bool(
+        member_account
+        and member_account["email"].casefold() == FOUNDER_EMAIL
+        and member_account["verified_at"] is None
+    )
+    return render_template(
+        "index.html",
+        events=get_events(),
+        members=members,
+        crew_count=member_count + len(FOUNDERS),
+        rsvp_counts=rsvp_counts,
+        preferred_activities=PREFERRED_ACTIVITIES,
+        member_account=member_account,
+        csrf_token=csrf_token(),
+        founders=FOUNDERS,
+        founder_account=founder_account,
+        founder_verification_required=founder_verification_required,
+        event_categories=EVENT_CATEGORIES,
+    )
+
+
+@app.get("/account/signup")
+def account_signup_page():
+    if session.get("member_account_id") is not None:
+        return redirect(url_for("home"))
+    return render_template("account.html", mode="signup", csrf_token=csrf_token())
+
+
+def process_signup(api_request):
+    payload = request.get_json(silent=True) if api_request else request.form
+    if api_request and not isinstance(payload, dict):
+        return jsonify(error="Submit signup details as a JSON object."), 400
+    if not (
+        valid_api_csrf_token() if api_request else valid_csrf_token()
+    ):
+        if api_request:
+            return jsonify(error="Your signup form expired. Reload and try again."), 403
+        flash("Your signup form expired. Reload the page and try again.", "error")
+        return redirect(url_for("account_signup_page"))
+
+    email = payload.get("email", "")
+    gamer_tag = payload.get("gamer_tag", "")
+    go_to_ride = payload.get("go_to_ride", payload.get("favorite_car", ""))
+    password = payload.get("password", "")
+    confirm_password = payload.get("confirm_password", "")
+    if not all(
+        isinstance(value, str)
+        for value in (email, gamer_tag, go_to_ride, password, confirm_password)
+    ):
+        error = "Complete every signup field using text values."
+        if api_request:
+            return jsonify(error=error), 400
+        flash(error, "error")
+        return redirect(url_for("account_signup_page"))
+
+    email = email.strip().casefold()
+    gamer_tag = gamer_tag.strip()
+    go_to_ride = go_to_ride.strip()
+
+    def reject(message, status=400, endpoint="account_signup_page"):
+        if api_request:
+            return jsonify(error=message), status
+        flash(message, "error")
+        return redirect(url_for(endpoint))
+
+    if (
+        not valid_email(email)
+        or not gamer_tag
+        or not go_to_ride
+        or len(gamer_tag) > 24
+        or len(go_to_ride) > 40
+        or any(ord(character) < 32 or ord(character) == 127 for character in gamer_tag)
+        or any(ord(character) < 32 or ord(character) == 127 for character in go_to_ride)
+        or len(password) < PASSWORD_MIN_LENGTH
+        or len(password) > 128
+        or password != confirm_password
+    ):
+        return reject(
+            "Check your email, gamer tag, go-to ride, and password. "
+            "Passwords must match and contain at least 12 characters."
+        )
+
+    with get_db() as connection:
+        existing_email = connection.execute(
+            "SELECT 1 FROM users WHERE LOWER(user_email) = LOWER(?)",
+            (email,),
+        ).fetchone()
+        existing_gamer_tag = connection.execute(
+            """
+            SELECT 1 FROM users WHERE LOWER(gamer_tag) = LOWER(?)
+            UNION ALL
+            SELECT 1 FROM members WHERE LOWER(gamer_tag) = LOWER(?)
+            LIMIT 1
+            """,
+            (gamer_tag, gamer_tag),
+        ).fetchone()
+
+    if existing_email:
+        return reject(
+            "An account already uses that email. Sign in instead.",
+            409,
+            "account_login_page",
+        )
+    if existing_gamer_tag:
+        return reject("That gamer tag is already in use. Choose another tag.", 409)
+
+    is_founder_email = email == FOUNDER_EMAIL
+    founder_verification_code = None
+    verified_at = (
+        None
+        if is_founder_email
+        else datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    )
+    try:
+        with get_db() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO users
+                    (user_email, gamer_tag, go_to_ride, password_hash, verified_at)
+                VALUES (?, ?, ?, ?, ?)
+                RETURNING id
+                """,
+                (
+                    email,
+                    gamer_tag,
+                    go_to_ride,
+                    generate_password_hash(password),
+                    verified_at,
+                ),
+            )
+            account_id = cursor.fetchone()["id"]
+            if is_founder_email:
+                founder_verification_code = issue_founder_verification(
+                    connection,
+                    account_id,
+                )
+    except DATABASE_INTEGRITY_ERROR_TYPES:
+        return reject("That email or gamer tag is already registered.", 409)
+
+    email_sent = True
+    if founder_verification_code:
+        success_message = (
+            "Your account is ready. Sign in and verify the founder email "
+            "to enable founder controls."
+        )
+    else:
+        success_message = "Your account is ready. Sign in to continue."
+    try:
+        if founder_verification_code:
+            send_signup_email(
+                email,
+                gamer_tag,
+                go_to_ride,
+                founder_verification_code,
+            )
+        else:
+            send_signup_email(email, gamer_tag, go_to_ride)
+    except RuntimeError:
+        email_sent = False
+        app.logger.error("Signup email is unavailable: GMAIL_APP_PASSWORD is not configured.")
+    except (OSError, smtplib.SMTPException):
+        email_sent = False
+        app.logger.exception("Unable to email signup details to %s.", FOUNDER_EMAIL)
+
+    if not email_sent:
+        success_message = (
+            "Your account is ready, but the club email could not be sent. "
+            "Sign in to continue."
+        )
+    if api_request:
+        return jsonify(
+            message=success_message,
+            email_sent=email_sent,
+            verification_required=bool(founder_verification_code),
+            sign_in_url=url_for("account_login_page"),
+        ), 201
+    flash(success_message, "success" if email_sent else "error")
+    return redirect(url_for("account_login_page"))
+
+
+@app.post("/api/signup")
+def api_signup():
+    return process_signup(api_request=True)
+
+
+@app.post("/account/signup")
+def account_signup():
+    return process_signup(api_request=False)
+
+
+@app.get("/account/login")
+def account_login_page():
+    if session.get("member_account_id") is not None:
+        return redirect(url_for("home"))
+    return render_template("account.html", mode="login", csrf_token=csrf_token())
+
+
+def process_signin(api_request):
+    payload = request.get_json(silent=True) if api_request else request.form
+    if api_request and not isinstance(payload, dict):
+        return jsonify(error="Submit sign-in details as a JSON object."), 400
+    if not (
+        valid_api_csrf_token() if api_request else valid_csrf_token()
+    ):
+        if api_request:
+            return jsonify(error="Your sign-in form expired. Reload and try again."), 403
+        flash("Your sign-in form expired. Reload the page and try again.", "error")
+        return redirect(url_for("account_login_page"))
+
+    email = payload.get("email", "")
+    password = payload.get("password", "")
+    if not isinstance(email, str) or not isinstance(password, str):
+        if api_request:
+            return jsonify(error="Enter a valid email address and password."), 400
+        flash("Enter a valid email address and password.", "error")
+        return redirect(url_for("account_login_page"))
+    email = email.strip().casefold()
+
+    with get_db() as connection:
+        account = connection.execute(
+            """
+            SELECT id, user_email AS email, gamer_tag,
+                   go_to_ride AS favorite_car, password_hash, verified_at
+            FROM users
+            WHERE user_email = ?
+            """,
+            (email,),
+        ).fetchone()
+
+    if (
+        account is None
+        or len(password) > 128
+        or not check_password_hash(account["password_hash"], password)
+    ):
+        if api_request:
+            return jsonify(error="Email or password is incorrect."), 401
+        flash("Email or password is incorrect.", "error")
+        return redirect(url_for("account_login_page"))
+
+    set_member_session(account)
+    redirect_url = (
+        url_for("founder_verification_page")
+        if account["email"].casefold() == FOUNDER_EMAIL
+        and account["verified_at"] is None
+        else url_for("home")
+    )
+    message = (
+        "Verify the founder email to enable founder controls."
+        if redirect_url == url_for("founder_verification_page")
+        else "Welcome back!"
+    )
+    if api_request:
+        return jsonify(message=message, redirect_url=redirect_url), 200
+    flash(message, "success")
+    return redirect(redirect_url)
+
+
+@app.post("/api/signin")
+def api_signin():
+    return process_signin(api_request=True)
+
+
+@app.post("/account/login")
+def account_login():
+    return process_signin(api_request=False)
+
+
+@app.get("/account/founder-verification")
+@member_required
+def founder_verification_page():
+    account = g.member_account
+    if account["email"].casefold() != FOUNDER_EMAIL:
+        return redirect(url_for("home"))
+    if account["verified_at"] is not None:
+        return redirect(url_for("home"))
+    return render_template(
+        "account.html",
+        mode="founder-verification",
+        csrf_token=csrf_token(),
+        verification_email=account["email"],
+    )
+
+
+@app.post("/account/founder-verification")
+@member_required
+def founder_verification():
+    account = g.member_account
+    if not valid_csrf_token():
+        flash("Your verification form expired. Reload the page and try again.", "error")
+        return redirect(url_for("founder_verification_page"))
+    if account["email"].casefold() != FOUNDER_EMAIL:
+        return redirect(url_for("home"))
+    if account["verified_at"] is not None:
+        return redirect(url_for("home"))
+
+    if request.form.get("action") == "resend":
+        verification_code = None
+        now = datetime.now(timezone.utc)
+        with get_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            sent_row = connection.execute(
+                """
+                SELECT verification_sent_at
+                FROM users
+                WHERE id = ? AND verified_at IS NULL
+                """,
+                (account["id"],),
+            ).fetchone()
+            if sent_row is None:
+                return redirect(url_for("home"))
+            sent_at = sent_row["verification_sent_at"]
+            if sent_at:
+                try:
+                    last_sent = datetime.strptime(
+                        sent_at, "%Y-%m-%d %H:%M:%S"
+                    ).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    last_sent = None
+                if last_sent and (now - last_sent).total_seconds() < 60:
+                    flash("Please wait a minute before requesting another code.", "error")
+                    return redirect(url_for("founder_verification_page"))
+            verification_code = issue_founder_verification(
+                connection,
+                account["id"],
+            )
+        try:
+            send_founder_verification_email(verification_code)
+        except RuntimeError:
+            app.logger.error(
+                "Founder verification email is unavailable because email is not configured."
+            )
+            flash("We couldn't send a verification code. Please try again later.", "error")
+        except (OSError, smtplib.SMTPException):
+            app.logger.exception("Unable to send a founder verification email.")
+            flash("We couldn't send a verification code. Please try again later.", "error")
+        else:
+            flash("A new verification code was sent to the founder inbox.", "success")
+        return redirect(url_for("founder_verification_page"))
+
+    submitted_code = request.form.get("verification_code", "").strip()
+    if not submitted_code or len(submitted_code) > 128:
+        flash("Enter the verification code from the founder inbox.", "error")
+        return redirect(url_for("founder_verification_page"))
+
+    now_text = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    verified = False
+    with get_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        verification = connection.execute(
+            """
+            SELECT verification_token_hash, verification_expires_at, verified_at
+            FROM users
+            WHERE id = ?
+            """,
+            (account["id"],),
+        ).fetchone()
+        if (
+            verification
+            and verification["verified_at"] is None
+            and verification["verification_token_hash"]
+            and verification["verification_expires_at"]
+            and verification["verification_expires_at"] > now_text
+        ):
+            submitted_hash = hashlib.sha256(
+                submitted_code.encode("utf-8")
+            ).hexdigest()
+            if secrets.compare_digest(
+                submitted_hash,
+                verification["verification_token_hash"],
+            ):
+                connection.execute(
+                    """
+                    UPDATE users
+                    SET verified_at = ?,
+                        verification_token_hash = NULL,
+                        verification_expires_at = NULL,
+                        verification_sent_at = NULL
+                    WHERE id = ?
+                    """,
+                    (now_text, account["id"]),
+                )
+                verified = True
+    if verified:
+        flash("Founder email verified. Founder controls are now enabled.", "success")
+        return redirect(url_for("home"))
+
+    flash("That code is invalid or expired. Request a new code and try again.", "error")
+    return redirect(url_for("founder_verification_page"))
+
+
+@app.post("/account/logout")
+@member_required
+def account_logout():
+    if not valid_csrf_token():
+        flash("Your sign-out form expired. Please try again.", "error")
+        return redirect(url_for("home"))
+    session.clear()
+    flash("You have signed out.", "success")
+    return redirect(url_for("auth_home"))
+
+
+@app.post("/api/logout")
+def api_logout():
+    if not valid_api_csrf_token():
+        return jsonify(error="Your sign-out form expired. Reload and try again."), 403
+    session.clear()
+    return jsonify(message="You have signed out."), 200
+
+
+@app.post("/rsvp")
+@member_required
+def rsvp():
+    if not valid_csrf_token():
+        flash("Your RSVP form expired. Reload the page and try again.", "error")
+        return redirect(url_for("home", _anchor="events"))
+
+    event_id = request.form.get("event_id", "")
+    gamer_tag = g.member_account["gamer_tag"]
+    valid_event_ids = {event["id"] for event in get_events()}
+
+    if event_id not in valid_event_ids:
+        flash("Choose a valid meetup to RSVP to.", "error")
+        return redirect(url_for("home", _anchor="events"))
+
+    with get_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing_rsvp = connection.execute(
+            "SELECT 1 FROM rsvps WHERE event_id = ? AND LOWER(gamer_tag) = LOWER(?)",
+            (event_id, gamer_tag),
+        ).fetchone()
+        if existing_rsvp:
+            connection.execute(
+                "DELETE FROM rsvps WHERE event_id = ? AND LOWER(gamer_tag) = LOWER(?)",
+                (event_id, gamer_tag),
+            )
+            flash("Your RSVP was removed.", "success")
+        else:
+            connection.execute(
+                "INSERT INTO rsvps (event_id, gamer_tag) VALUES (?, ?)",
+                (event_id, gamer_tag),
+            )
+            flash("RSVP saved. We'll see you there!", "success")
+    return redirect(url_for("home", _anchor="events"))
+
+
+initialize_database()
+
+
+if __name__ == "__main__":
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")

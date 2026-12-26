@@ -1,0 +1,987 @@
+import os
+import re
+import sqlite3
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+
+_test_database_dir = tempfile.TemporaryDirectory()
+_original_database_setting = os.environ.get("CLUB_DATABASE")
+os.environ["CLUB_DATABASE"] = str(Path(_test_database_dir.name) / "bootstrap.db")
+
+import app as site
+
+if _original_database_setting is None:
+    os.environ.pop("CLUB_DATABASE", None)
+else:
+    os.environ["CLUB_DATABASE"] = _original_database_setting
+
+
+class ClubAppTests(unittest.TestCase):
+    def setUp(self):
+        self.database_dir = tempfile.TemporaryDirectory()
+        self.original_database = site.DATABASE
+        site.DATABASE = Path(self.database_dir.name) / "club.db"
+        site.initialize_database()
+        site.app.config["TESTING"] = True
+        self.client = site.app.test_client()
+
+    def tearDown(self):
+        site.DATABASE = self.original_database
+        self.database_dir.cleanup()
+
+    def csrf_token(self, path):
+        response = self.client.get(path)
+        self.assertEqual(response.status_code, 200)
+        match = re.search(rb'name="csrf_token" value="([^"]+)"', response.data)
+        self.assertIsNotNone(match)
+        return match.group(1).decode()
+
+    def signup(self, email="driver@example.com", gamer_tag="smoke.driver"):
+        token = self.csrf_token("/account/signup")
+        with patch.object(site, "send_signup_email") as send_signup_email:
+            response = self.client.post(
+                "/account/signup",
+                data={
+                    "csrf_token": token,
+                    "email": email,
+                    "gamer_tag": gamer_tag,
+                    "go_to_ride": "Nissan Silvia S15",
+                    "password": "a-strong-password-123",
+                    "confirm_password": "a-strong-password-123",
+                },
+            )
+        self.assertEqual(response.status_code, 302)
+        if email.casefold() == site.FOUNDER_EMAIL:
+            send_signup_email.assert_called_once()
+            sent_args = send_signup_email.call_args.args
+            self.assertEqual(
+                sent_args[:3],
+                (email.lower(), gamer_tag, "Nissan Silvia S15"),
+            )
+            self.assertTrue(sent_args[3])
+            return sent_args[3]
+        send_signup_email.assert_called_once_with(
+            email.lower(), gamer_tag, "Nissan Silvia S15"
+        )
+        return None
+
+    def login(self, email="driver@example.com"):
+        token = self.csrf_token("/account/login")
+        response = self.client.post(
+            "/account/login",
+            data={
+                "csrf_token": token,
+                "email": email,
+                "password": "a-strong-password-123",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+
+    def verify_founder(self, verification_code):
+        token = self.csrf_token("/account/founder-verification")
+        response = self.client.post(
+            "/account/founder-verification",
+            data={
+                "csrf_token": token,
+                "verification_code": verification_code,
+                "action": "verify",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+
+    def application_payload(self, **overrides):
+        with self.client.session_transaction() as browser_session:
+            csrf_token = browser_session["csrf_token"]
+        payload = {
+            "applicant_name": "Sample Applicant",
+            "applicant_email": "driver@example.com",
+            "gamer_tag": "smoke.driver",
+            "go_to_ride": "Nissan Silvia S15",
+            "age": 19,
+            "active_player_agreed": "true",
+            "respectful_conduct_agreed": "true",
+            "teamwork_agreed": "true",
+            "in_game_name": "MSS • smoke.driver",
+            "gc_nickname": "smoke.driver",
+            "favorite_activity": "Cruises",
+            "play_schedule": "Weekends",
+            "notes": "I enjoy driving with the crew.",
+            "group_chat_agreed": "true",
+            "main_account_confirmed": "true",
+            "facebook_profile_url": "https://www.facebook.com/smoke.driver",
+            "contact_number": "+1 555 123 4567",
+            "id_type": "School ID",
+            "id_agreed": "true",
+            "final_reminder_agreed": "true",
+        }
+        payload.update(overrides)
+        return payload, {"X-CSRF-Token": csrf_token}
+
+    def test_health_static_assets_and_public_event_view(self):
+        health = self.client.get("/healthz")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json, {"status": "ok"})
+        static_response = self.client.get("/static/styles.css")
+        self.assertEqual(static_response.status_code, 200)
+        self.assertIn(b"#f1f2f5", static_response.data)
+        static_response.close()
+
+        signup_page = self.client.get("/account/signup")
+        self.assertEqual(signup_page.status_code, 200)
+        self.assertIn(b"JOIN THE<br><span>CREW.</span>", signup_page.data)
+        self.assertIn(b'data-api-url="/api/signup"', signup_page.data)
+        self.assertIn(b"Your password is securely hashed", signup_page.data)
+
+        response = self.client.get("/club")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Midnight Mountain Run", response.data)
+        self.assertIn(b"SIGN IN", response.data)
+        self.assertIn(b"05</span> / CLUB APPLICATION", response.data)
+        self.assertIn(b"MSS \xe2\x80\xa2 Your Name", response.data)
+        self.assertIn(b"Official Club", response.data)
+        self.assertIn(
+            b'04</span> / PULL UP <span>05</span> / CLUB APPLICATION',
+            response.data,
+        )
+        self.assertEqual(response.data.count(b'class="account-gate'), 1)
+        self.assertNotIn(b"data-event-add", response.data)
+        self.assertNotIn(b"data-event-edit", response.data)
+        events = self.client.get("/api/events")
+        self.assertEqual(events.status_code, 200)
+        self.assertEqual(
+            [event["category"] for event in events.json],
+            ["CRUISE", "CAR MEET", "DRIVE"],
+        )
+
+        rsvp = self.client.post("/rsvp", data={"event_id": "night-cruise"})
+        self.assertEqual(rsvp.status_code, 302)
+        self.assertEqual(rsvp.headers["Location"], "/account/login")
+
+    def test_api_signup_signin_and_logout_use_hashed_users_and_session_identity(self):
+        token = self.csrf_token("/account/signup")
+        headers = {"X-CSRF-Token": token}
+        payload = {
+            "email": "New.Driver@Example.com",
+            "gamer_tag": "new.driver",
+            "go_to_ride": "Nissan Silvia S15",
+            "password": "a-strong-password-123",
+            "confirm_password": "a-strong-password-123",
+        }
+        with patch.object(site, "send_signup_email") as send_signup_email:
+            created = self.client.post("/api/signup", json=payload, headers=headers)
+        self.assertEqual(created.status_code, 201)
+        self.assertTrue(created.json["email_sent"])
+        send_signup_email.assert_called_once_with(
+            "new.driver@example.com",
+            "new.driver",
+            "Nissan Silvia S15",
+        )
+
+        with site.get_db() as connection:
+            user = connection.execute(
+                """
+                SELECT user_email, gamer_tag, go_to_ride, password_hash
+                FROM users
+                WHERE user_email = ?
+                """,
+                ("new.driver@example.com",),
+            ).fetchone()
+        self.assertEqual(user["gamer_tag"], "new.driver")
+        self.assertEqual(user["go_to_ride"], "Nissan Silvia S15")
+        self.assertNotEqual(user["password_hash"], payload["password"])
+        self.assertTrue(
+            site.check_password_hash(user["password_hash"], payload["password"])
+        )
+
+        duplicate = self.client.post("/api/signup", json=payload, headers=headers)
+        self.assertEqual(duplicate.status_code, 409)
+
+        login = self.client.post(
+            "/api/signin",
+            json={"email": "NEW.DRIVER@example.com", "password": payload["password"]},
+            headers=headers,
+        )
+        self.assertEqual(login.status_code, 200)
+        self.assertEqual(login.json["redirect_url"], "/club")
+        with self.client.session_transaction() as browser_session:
+            self.assertEqual(browser_session["user_email"], "new.driver@example.com")
+            self.assertEqual(browser_session["gamer_tag"], "new.driver")
+            self.assertEqual(browser_session["go_to_ride"], "Nissan Silvia S15")
+            self.assertFalse(browser_session["is_founder"])
+            logout_token = browser_session["csrf_token"]
+
+        logout = self.client.post(
+            "/api/logout",
+            headers={"X-CSRF-Token": logout_token},
+        )
+        self.assertEqual(logout.status_code, 200)
+        with self.client.session_transaction() as browser_session:
+            self.assertNotIn("user_email", browser_session)
+
+    def test_api_signup_rejects_bad_email_short_password_and_mismatch(self):
+        token = self.csrf_token("/account/signup")
+        headers = {"X-CSRF-Token": token}
+        valid_payload = {
+            "email": "driver@example.com",
+            "gamer_tag": "smoke.driver",
+            "go_to_ride": "Nissan Silvia S15",
+            "password": "a-strong-password-123",
+            "confirm_password": "a-strong-password-123",
+        }
+        invalid_payloads = (
+            {"email": "not-an-email"},
+            {"password": "too-short"},
+            {"confirm_password": "a-different-password"},
+        )
+        for override in invalid_payloads:
+            with self.subTest(override=override):
+                payload = {**valid_payload, **override}
+                response = self.client.post("/api/signup", json=payload, headers=headers)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("error", response.json)
+        with site.get_db() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM users").fetchone()[0],
+                0,
+            )
+
+    def test_signup_notification_never_contains_password(self):
+        with patch.object(site, "send_gmail_message") as send_gmail_message:
+            site.send_signup_email(
+                "driver@example.com",
+                "smoke.driver",
+                "Nissan Silvia S15",
+            )
+        message = send_gmail_message.call_args.args[0]
+        self.assertIn("Go-to ride: Nissan Silvia S15", message.get_content())
+        self.assertNotIn("password", message.get_content().casefold())
+
+    def test_database_initialization_is_safe_across_concurrent_workers(self):
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            list(executor.map(lambda _: site.initialize_database(), range(4)))
+        with site.get_db() as connection:
+            event_count = connection.execute(
+                "SELECT COUNT(*) FROM events"
+            ).fetchone()[0]
+        self.assertEqual(event_count, len(site.EVENTS))
+
+    def test_database_uses_canonical_tables_and_seeds_only_when_events_are_empty(self):
+        with site.get_db() as connection:
+            table_names = {
+                row["name"]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            self.assertTrue(
+                {"users", "events", "rsvps", "applications"}.issubset(table_names)
+            )
+            connection.execute("DELETE FROM events")
+
+        site.initialize_database()
+        with site.get_db() as connection:
+            events = connection.execute(
+                "SELECT id, date, title, location, tag FROM events ORDER BY sort_order"
+            ).fetchall()
+        self.assertEqual(len(events), len(site.EVENTS))
+        self.assertEqual(
+            [row["title"] for row in events],
+            [event["title"] for event in site.EVENTS],
+        )
+
+    def test_postgres_adapter_translates_sqlite_placeholders(self):
+        self.assertEqual(
+            site.PostgresConnection._adapt_query(
+                "SELECT * FROM users WHERE id = ? AND user_email = ?"
+            ),
+            "SELECT * FROM users WHERE id = %s AND user_email = %s",
+        )
+
+    def test_existing_founder_account_is_unverified_on_upgrade(self):
+        test_database = site.DATABASE
+        legacy_database = Path(self.database_dir.name) / "legacy_founder.db"
+        connection = sqlite3.connect(legacy_database)
+        try:
+            with connection:
+                connection.execute(
+                    """
+                    CREATE TABLE member_accounts (
+                        id INTEGER PRIMARY KEY,
+                        email TEXT NOT NULL UNIQUE,
+                        gamer_tag TEXT NOT NULL UNIQUE,
+                        favorite_car TEXT NOT NULL,
+                        password_hash TEXT NOT NULL,
+                        verified_at TEXT,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO member_accounts
+                        (email, gamer_tag, favorite_car, password_hash, verified_at)
+                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    """,
+                    (
+                        site.FOUNDER_EMAIL,
+                        "existing.founder",
+                        "Nissan Silvia S15",
+                        "unused-test-hash",
+                    ),
+                )
+        finally:
+            connection.close()
+
+        site.DATABASE = legacy_database
+        try:
+            site.initialize_database()
+            with site.get_db() as connection:
+                founder = connection.execute(
+                    """
+                    SELECT user_email, gamer_tag, go_to_ride,
+                           verified_at, verification_token_hash
+                    FROM users
+                    WHERE user_email = ?
+                    """,
+                    (site.FOUNDER_EMAIL,),
+                ).fetchone()
+            self.assertEqual(founder["user_email"], site.FOUNDER_EMAIL)
+            self.assertEqual(founder["gamer_tag"], "existing.founder")
+            self.assertEqual(founder["go_to_ride"], "Nissan Silvia S15")
+            self.assertIsNone(founder["verified_at"])
+            self.assertIsNone(founder["verification_token_hash"])
+        finally:
+            site.DATABASE = test_database
+
+    def test_existing_database_migrates_event_icons_and_member_account_id(self):
+        test_database = site.DATABASE
+        legacy_database = Path(self.database_dir.name) / "legacy.db"
+        with sqlite3.connect(legacy_database) as connection:
+            connection.execute(
+                """
+                CREATE TABLE members (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    gamer_tag TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    favorite_car TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO members (gamer_tag, favorite_car) VALUES (?, ?)",
+                ("existing.driver", "Nissan Silvia S15"),
+            )
+            connection.execute(
+                """
+                CREATE TABLE applications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id INTEGER NOT NULL,
+                    applicant_name TEXT NOT NULL,
+                    car_build TEXT NOT NULL,
+                    applicant_email TEXT NOT NULL,
+                    favorite_activity TEXT NOT NULL,
+                    play_schedule TEXT NOT NULL,
+                    notes TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    email_sent_at TEXT
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO applications (
+                    account_id, applicant_name, car_build, applicant_email,
+                    favorite_activity, play_schedule, notes, created_at
+                ) VALUES (1, 'existing.driver', 'Silvia', 'existing@example.com',
+                          'Cruises', 'Weekends', 'Legacy application', '2026-01-01 00:00:00')
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE club_events (
+                    id TEXT PRIMARY KEY,
+                    date TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    tag TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL
+                )
+                """
+            )
+            connection.executemany(
+                """
+                INSERT INTO club_events
+                    (id, date, title, location, description, tag, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        event["id"],
+                        event["date"],
+                        event["title"],
+                        event["location"],
+                        event["description"],
+                        event["tag"],
+                        order,
+                    )
+                    for order, event in enumerate(site.EVENTS)
+                ],
+            )
+            connection.execute(
+                """
+                CREATE TABLE event_rsvps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL,
+                    gamer_tag TEXT NOT NULL COLLATE NOCASE,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(event_id, gamer_tag)
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO event_rsvps (event_id, gamer_tag) VALUES (?, ?)",
+                ("night-cruise", "legacy.driver"),
+            )
+        connection.close()
+
+        site.DATABASE = legacy_database
+        try:
+            site.initialize_database()
+            with site.get_db() as connection:
+                member_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(members)")
+                }
+                icons = {
+                    row["id"]: row["icon"]
+                    for row in connection.execute("SELECT id, icon FROM events")
+                }
+                member_count = connection.execute(
+                    "SELECT COUNT(*) FROM members"
+                ).fetchone()[0]
+                saved_application = connection.execute(
+                    "SELECT notes, age, in_game_name FROM applications WHERE id = 1"
+                ).fetchone()
+                migrated_rsvp = connection.execute(
+                    "SELECT event_id, gamer_tag FROM rsvps"
+                ).fetchone()
+            self.assertIn("account_id", member_columns)
+            self.assertEqual(member_count, 1)
+            self.assertEqual(saved_application["notes"], "Legacy application")
+            self.assertIsNone(saved_application["age"])
+            self.assertIsNone(saved_application["in_game_name"])
+            self.assertEqual(migrated_rsvp["event_id"], "night-cruise")
+            self.assertEqual(migrated_rsvp["gamer_tag"], "legacy.driver")
+            self.assertEqual(
+                icons,
+                {
+                    "night-cruise": "↗",
+                    "meet-and-show": "✳",
+                    "touge-session": "⌁",
+                },
+            )
+        finally:
+            site.DATABASE = test_database
+
+    def test_signup_login_roster_and_rsvp(self):
+        self.signup()
+        self.login()
+
+        club_page = self.client.get("/club")
+        self.assertEqual(club_page.status_code, 200)
+        self.assertIn(b"Skyred", club_page.data)
+        self.assertIn(b"Saiyxn", club_page.data)
+        self.assertIn(b"2 / OPEN INVITE", club_page.data)
+        self.assertIn(b"Be the next driver to join the lineup.", club_page.data)
+
+        token_match = re.search(
+            rb'name="csrf_token" value="([^"]+)"', club_page.data
+        )
+        self.assertIsNotNone(token_match)
+        data = {"csrf_token": token_match.group(1).decode(), "event_id": "night-cruise"}
+        self.assertEqual(self.client.post("/rsvp", data=data).status_code, 302)
+        self.assertIn(b"1 DRIVER GOING", self.client.get("/club").data)
+        self.assertEqual(self.client.post("/rsvp", data=data).status_code, 302)
+        page_after_removal = self.client.get("/club")
+        self.assertIn(b"0 DRIVERS GOING", page_after_removal.data)
+        self.assertIn(b"Your RSVP was removed.", page_after_removal.data)
+        self.assertEqual(self.client.post("/rsvp", data=data).status_code, 302)
+        self.assertIn(b"1 DRIVER GOING", self.client.get("/club").data)
+
+    def test_founder_can_create_edit_and_delete_montage_event(self):
+        verification_code = self.signup(
+            email="Skyred.AJ@gmail.com",
+            gamer_tag="skyred.founder",
+        )
+        self.login(email="SKYRED.AJ@GMAIL.COM")
+        self.verify_founder(verification_code)
+
+        page = self.client.get("/club")
+        self.assertIn(b"FOUNDER MODE", page.data)
+        self.assertIn(b"data-event-add", page.data)
+        self.assertIn(b"data-event-edit", page.data)
+        with self.client.session_transaction() as browser_session:
+            csrf_token = browser_session["csrf_token"]
+        headers = {"X-CSRF-Token": csrf_token}
+        payload = {
+            "category": "MONTAGE",
+            "icon": "✦",
+            "day": "SAT",
+            "time": "22:15",
+            "title": "Night Montage Session",
+            "location": "City Center · Lobby 15",
+            "description": "A late-night montage meetup.",
+        }
+
+        created = self.client.post("/api/events", json=payload, headers=headers)
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json["category"], "MONTAGE")
+        self.assertEqual(created.json["date"], "SAT · 22:15")
+        event_id = created.json["id"]
+
+        payload["title"] = "Updated Montage Session"
+        updated = self.client.put(
+            f"/api/events/{event_id}", json=payload, headers=headers
+        )
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json["title"], "Updated Montage Session")
+
+        deleted = self.client.delete(f"/api/events/{event_id}", headers=headers)
+        self.assertEqual(deleted.status_code, 204)
+        self.assertNotIn(
+            event_id,
+            [event["id"] for event in self.client.get("/api/events").json],
+        )
+
+    def test_event_mutations_are_forbidden_for_guests_and_regular_users(self):
+        payload = {
+            "category": "DRIVE",
+            "icon": "↗",
+            "day": "SUN",
+            "time": "21:00",
+            "title": "Test Drive",
+            "location": "West Mountain",
+            "description": "Test event.",
+        }
+        for method in ("post", "put", "delete"):
+            path = "/api/events" if method == "post" else "/api/events/missing"
+            response = getattr(self.client, method)(path, json=payload)
+            self.assertEqual(response.status_code, 403)
+
+        self.signup()
+        self.login()
+        with self.client.session_transaction() as browser_session:
+            csrf_token = browser_session["csrf_token"]
+        headers = {"X-CSRF-Token": csrf_token}
+        page = self.client.get("/club")
+        self.assertNotIn(b"FOUNDER MODE", page.data)
+        self.assertNotIn(b"data-event-add", page.data)
+        self.assertNotIn(b"data-event-edit", page.data)
+        for method in ("post", "put", "delete"):
+            path = "/api/events" if method == "post" else "/api/events/missing"
+            response = getattr(self.client, method)(
+                path, json=payload, headers=headers
+            )
+            self.assertEqual(response.status_code, 403)
+
+    def test_founder_event_api_rejects_invalid_data_and_missing_csrf(self):
+        verification_code = self.signup(
+            email="skyred.aj@gmail.com",
+            gamer_tag="skyred.founder",
+        )
+        self.login(email="skyred.aj@gmail.com")
+        self.verify_founder(verification_code)
+        payload = {
+            "category": "OTHER",
+            "icon": "↗",
+            "day": "FRI",
+            "time": "20:30",
+            "title": "Invalid category",
+            "location": "Lobby",
+            "description": "Not accepted.",
+        }
+        self.assertEqual(
+            self.client.post("/api/events", json=payload).status_code, 403
+        )
+        with self.client.session_transaction() as browser_session:
+            csrf_token = browser_session["csrf_token"]
+        response = self.client.post(
+            "/api/events",
+            json=payload,
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_founder_privileges_require_verification_code(self):
+        verification_code = self.signup(
+            email="skyred.aj@gmail.com",
+            gamer_tag="skyred.founder",
+        )
+        self.login(email="skyred.aj@gmail.com")
+        with self.client.session_transaction() as browser_session:
+            self.assertEqual(browser_session["user_email"], "skyred.aj@gmail.com")
+            self.assertEqual(browser_session["gamer_tag"], "skyred.founder")
+            self.assertEqual(browser_session["go_to_ride"], "Nissan Silvia S15")
+            self.assertTrue(browser_session["is_founder"])
+        page = self.client.get("/club")
+        self.assertIn(b"VERIFY FOUNDER EMAIL", page.data)
+        self.assertNotIn(b"FOUNDER MODE", page.data)
+        self.assertNotIn(b"data-event-add", page.data)
+
+        with self.client.session_transaction() as browser_session:
+            csrf_token = browser_session["csrf_token"]
+        denied = self.client.post(
+            "/api/events",
+            json={
+                "category": "DRIVE",
+                "icon": "↗",
+                "day": "FRI",
+                "time": "20:30",
+                "title": "Should not be created",
+                "location": "Lobby",
+                "description": "Unverified account.",
+            },
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertEqual(denied.status_code, 403)
+
+        form_token = self.csrf_token("/account/founder-verification")
+        invalid = self.client.post(
+            "/account/founder-verification",
+            data={
+                "csrf_token": form_token,
+                "verification_code": "incorrect-code",
+                "action": "verify",
+            },
+        )
+        self.assertEqual(invalid.status_code, 302)
+        self.verify_founder(verification_code)
+        self.assertIn(b"FOUNDER MODE", self.client.get("/club").data)
+
+    def test_application_is_saved_before_email_attempt_and_smtp_error_is_hidden(self):
+        self.signup()
+        self.login()
+        payload, headers = self.application_payload()
+
+        def fail_after_check(application):
+            with site.get_db() as connection:
+                saved = connection.execute(
+                    "SELECT notes, in_game_name FROM applications WHERE id = ?",
+                    (application["id"],),
+                ).fetchone()
+            self.assertEqual(saved["notes"], payload["notes"])
+            self.assertEqual(saved["in_game_name"], payload["in_game_name"])
+            raise site.smtplib.SMTPAuthenticationError(535, b"private smtp details")
+
+        with patch.object(
+            site, "send_application_email", side_effect=fail_after_check
+        ) as send_application_email:
+            response = self.client.post(
+                "/api/apply", json=payload, headers=headers
+            )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertFalse(response.json["email_sent"])
+        self.assertTrue(response.json["saved"])
+        self.assertIn("saved", response.json["error"])
+        self.assertNotIn(b"private smtp details", response.data)
+        send_application_email.assert_called_once()
+        with site.get_db() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM applications").fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM members").fetchone()[0],
+                0,
+            )
+
+    def test_application_api_requires_login_and_csrf(self):
+        payload = {"applicant_name": "Sample Applicant"}
+        self.assertEqual(
+            self.client.post("/api/apply", json=payload).status_code,
+            401,
+        )
+        self.signup()
+        self.login()
+        response = self.client.post("/api/apply", json=payload)
+        self.assertEqual(response.status_code, 403)
+        with site.get_db() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM applications").fetchone()[0],
+                0,
+            )
+
+    def test_application_api_rejects_invalid_requirements_without_saving(self):
+        self.signup()
+        self.login()
+        invalid_payloads = (
+            {"age": 15},
+            {"age": "not an age"},
+            {"in_game_name": "smoke.driver"},
+            {"active_player_agreed": "false"},
+            {"facebook_profile_url": "https://example.com/profile"},
+            {"contact_number": "123"},
+            {"id_type": "Passport"},
+            {"notes": "x" * 501},
+        )
+        for overrides in invalid_payloads:
+            with self.subTest(overrides=overrides):
+                payload, headers = self.application_payload(**overrides)
+                response = self.client.post(
+                    "/api/apply", json=payload, headers=headers
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("error", response.json)
+        with site.get_db() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM applications").fetchone()[0],
+                0,
+            )
+
+    def test_application_success_updates_email_status_and_roster(self):
+        self.signup()
+        self.login()
+        page = self.client.get("/club")
+        self.assertIn(
+            b'name="final_reminder_agreed" type="checkbox" value="true" required',
+            page.data,
+        )
+        payload, headers = self.application_payload(
+            applicant_name=" Sample Applicant ",
+            applicant_email="attacker@example.com",
+            gamer_tag="spoofed.tag",
+            go_to_ride="spoofed ride",
+            play_schedule=" Weekends ",
+            notes=" I enjoy driving with the crew. ",
+        )
+        with patch.object(site, "send_application_email") as send_application_email:
+            response = self.client.post(
+                "/api/apply", json=payload, headers=headers
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json["email_sent"])
+        email_application = send_application_email.call_args.args[0]
+        self.assertEqual(email_application["applicant_email"], "driver@example.com")
+        self.assertEqual(email_application["gamer_tag"], "smoke.driver")
+        self.assertEqual(email_application["go_to_ride"], "Nissan Silvia S15")
+        self.assertEqual(email_application["applicant_name"], "Sample Applicant")
+        self.assertEqual(email_application["in_game_name"], "MSS • smoke.driver")
+        self.assertEqual(email_application["favorite_activity"], "Cruises")
+        self.assertEqual(email_application["play_schedule"], "Weekends")
+        self.assertEqual(email_application["notes"], "I enjoy driving with the crew.")
+        self.assertIn("agreement_timestamp", email_application)
+        duplicate, duplicate_headers = self.application_payload()
+        self.assertEqual(
+            self.client.post(
+                "/api/apply", json=duplicate, headers=duplicate_headers
+            ).status_code,
+            409,
+        )
+        with site.get_db() as connection:
+            saved = connection.execute(
+                """
+                SELECT email_sent_at, age, facebook_profile_url, id_agreed,
+                       applicant_email, account_gamer_tag, go_to_ride
+                FROM applications
+                """
+            ).fetchone()
+            self.assertIsNotNone(saved["email_sent_at"])
+            self.assertEqual(saved["age"], 19)
+            self.assertEqual(
+                saved["facebook_profile_url"],
+                "https://www.facebook.com/smoke.driver",
+            )
+            self.assertEqual(saved["id_agreed"], 1)
+            self.assertEqual(saved["applicant_email"], "driver@example.com")
+            self.assertEqual(saved["account_gamer_tag"], "smoke.driver")
+            self.assertEqual(saved["go_to_ride"], "Nissan Silvia S15")
+            member = connection.execute(
+                "SELECT gamer_tag, favorite_car FROM members"
+            ).fetchone()
+            self.assertEqual(member["gamer_tag"], "MSS • smoke.driver")
+            self.assertEqual(member["favorite_car"], "Nissan Silvia S15")
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM members").fetchone()[0],
+                1,
+            )
+
+    def test_application_email_has_requested_headers_and_content(self):
+        application = {
+            "applicant_name": "Sample Applicant",
+            "applicant_email": "driver@example.com",
+            "gamer_tag": "smoke.driver",
+            "go_to_ride": "Nissan Silvia S15",
+            "age": 19,
+            "active_player_agreed": True,
+            "respectful_conduct_agreed": True,
+            "teamwork_agreed": True,
+            "in_game_name": "MSS • smoke.driver",
+            "gc_nickname": "smoke.driver",
+            "favorite_activity": "Cruises",
+            "play_schedule": "Weekends",
+            "notes": "Clean runs.",
+            "group_chat_agreed": True,
+            "main_account_confirmed": True,
+            "facebook_profile_url": "https://www.facebook.com/smoke.driver",
+            "contact_number": "+1 555 123 4567",
+            "id_type": "School ID",
+            "id_agreed": True,
+            "final_reminder_agreed": True,
+            "agreement_timestamp": "2026-01-02 03:04:05 UTC",
+        }
+        with (
+            patch.dict(os.environ, {"GMAIL_APP_PASSWORD": "test-app-password"}),
+            patch.object(site, "FOUNDER_EMAIL", "founder@example.com"),
+            patch.object(site, "SMTP_SENDER_EMAIL", "sender@example.com"),
+            patch.object(site.smtplib, "SMTP_SSL") as smtp_ssl,
+        ):
+            site.send_application_email(application)
+
+        smtp = smtp_ssl.return_value.__enter__.return_value
+        call_args, call_kwargs = smtp_ssl.call_args
+        self.assertEqual(call_args, ("smtp.gmail.com", 465))
+        self.assertEqual(call_kwargs["timeout"], 15)
+        self.assertIsNotNone(call_kwargs["context"])
+        smtp.login.assert_called_once_with("sender@example.com", "test-app-password")
+        message = smtp.send_message.call_args.args[0]
+        self.assertEqual(
+            message["Subject"],
+            "[MSS Club Application] MSS • smoke.driver — Nissan Silvia S15 (Age 19)",
+        )
+        self.assertEqual(message["To"], "founder@example.com")
+        self.assertEqual(message["Reply-To"], "driver@example.com")
+        for field in (
+            "PLAYER ACCOUNT",
+            "Email: driver@example.com",
+            "CPM2 Gamer Tag: smoke.driver",
+            "Go-To Ride: Nissan Silvia S15",
+            "Full Name: Sample Applicant",
+            "Age: 19",
+            "In-Game Name: MSS • smoke.driver",
+            "Favorite Activity: Cruises",
+            "Usual Play Schedule: Weekends",
+            "Anything Else: Clean runs.",
+            "Facebook Profile: https://www.facebook.com/smoke.driver",
+            "Contact Number: +1 555 123 4567",
+            "Valid ID Type: School ID",
+            "Agreed at (UTC): 2026-01-02 03:04:05 UTC",
+        ):
+            self.assertIn(field, message.get_content())
+
+    def test_founder_verification_email_contains_code_and_targets_founder_inbox(self):
+        with patch.object(site, "send_gmail_message") as send_gmail_message:
+            site.send_founder_verification_email("one-time-verification-code")
+
+        message = send_gmail_message.call_args.args[0]
+        self.assertEqual(message["To"], site.FOUNDER_EMAIL)
+        self.assertIn("one-time-verification-code", message.get_content())
+        self.assertIn("expires in 15 minutes", message.get_content())
+
+    def test_founder_can_resend_code_and_old_code_stops_working(self):
+        first_code = self.signup(
+            email="skyred.aj@gmail.com",
+            gamer_tag="skyred.founder",
+        )
+        self.login(email="skyred.aj@gmail.com")
+        with site.get_db() as connection:
+            connection.execute(
+                """
+                UPDATE users
+                SET verification_sent_at = datetime('now', '-2 minutes')
+                WHERE user_email = ?
+                """,
+                (site.FOUNDER_EMAIL,),
+            )
+
+        csrf = self.csrf_token("/account/founder-verification")
+        with patch.object(
+            site, "send_founder_verification_email"
+        ) as send_verification:
+            resent = self.client.post(
+                "/account/founder-verification",
+                data={"csrf_token": csrf, "action": "resend"},
+            )
+        self.assertEqual(resent.status_code, 302)
+        send_verification.assert_called_once()
+        second_code = send_verification.call_args.args[0]
+        self.assertNotEqual(first_code, second_code)
+
+        invalid = self.client.post(
+            "/account/founder-verification",
+            data={
+                "csrf_token": csrf,
+                "verification_code": first_code,
+                "action": "verify",
+            },
+        )
+        self.assertEqual(invalid.status_code, 302)
+        self.verify_founder(second_code)
+        self.assertIn(b"FOUNDER MODE", self.client.get("/club").data)
+
+    def test_application_validation_and_rate_limit(self):
+        self.signup()
+        self.login()
+        payload, headers = self.application_payload(final_reminder_agreed=False)
+        unagreed = self.client.post("/api/apply", json=payload, headers=headers)
+        self.assertEqual(unagreed.status_code, 400)
+        self.assertIn("agree", unagreed.json["error"])
+
+        payload, headers = self.application_payload(notes="x" * 501)
+        invalid = self.client.post("/api/apply", json=payload, headers=headers)
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("500 characters", invalid.json["error"])
+
+        payload, headers = self.application_payload()
+        payload.pop("play_schedule")
+        invalid = self.client.post("/api/apply", json=payload, headers=headers)
+        self.assertEqual(invalid.status_code, 400)
+
+        payload, headers = self.application_payload()
+        with patch.object(
+            site, "send_application_email", side_effect=RuntimeError("not configured")
+        ):
+            for _ in range(site.APPLICATION_RATE_LIMIT):
+                self.assertEqual(
+                    self.client.post(
+                        "/api/apply", json=payload, headers=headers
+                    ).status_code,
+                    500,
+                )
+            limited = self.client.post(
+                "/api/apply", json=payload, headers=headers
+            )
+        self.assertEqual(limited.status_code, 429)
+        with site.get_db() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM applications").fetchone()[0],
+                site.APPLICATION_RATE_LIMIT,
+            )
+
+    def test_invalid_csrf_does_not_create_account(self):
+        response = self.client.post(
+            "/account/signup",
+            data={
+                "csrf_token": "invalid",
+                "email": "driver@example.com",
+                "gamer_tag": "smoke.driver",
+                "go_to_ride": "Nissan Silvia S15",
+                "password": "a-strong-password-123",
+                "confirm_password": "a-strong-password-123",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        with site.get_db() as connection:
+            account_count = connection.execute(
+                "SELECT COUNT(*) FROM users"
+            ).fetchone()[0]
+        self.assertEqual(account_count, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

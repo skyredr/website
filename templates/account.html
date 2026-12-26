@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <meta name="description" content="Player account access for Midnight Suki Society.">
+  <title>{% if mode == "choice" %}Sign In or Sign Up{% elif mode == "signup" %}Create Account{% elif mode == "founder-verification" %}Verify Founder Email{% else %}Sign In{% endif %} — Midnight Suki Society</title>
+  <link rel="icon" type="image/jpeg" href="{{ url_for('static', filename='midnight-suki-logo.jpeg') }}">
+  <script src="{{ url_for('static', filename='theme.js') }}"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body class="account-page">
+  <header class="site-header">
+    <a class="brand" href="{{ url_for('auth_home') }}" aria-label="Midnight Suki Society home">
+      <img class="brand-logo" src="{{ url_for('static', filename='midnight-suki-logo.jpeg') }}" alt="Midnight Suki Society">
+    </a>
+    <div class="account-header-actions">
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">DARK MODE</button>
+      <a class="header-join" href="{{ url_for('auth_home') }}">BACK TO START <span>↗</span></a>
+    </div>
+  </header>
+  <main class="account-page-wrap">
+    <section class="account-card">
+      <div class="section-kicker"><span>PLAYER ACCOUNT</span> / MIDNIGHT SUKI SOCIETY</div>
+      {% if mode == "choice" %}
+        <h1>YOUR CREW.<br><span>YOUR CALL.</span></h1>
+        <p class="account-intro">Sign in to return to the club, or create a player account to join Midnight Suki Society.</p>
+        <div class="account-choice-actions">
+          <a class="button button-lime" href="{{ url_for('account_login_page') }}">SIGN IN <span>↗</span></a>
+          <a class="button account-choice-secondary" href="{{ url_for('account_signup_page') }}">CREATE ACCOUNT <span>↗</span></a>
+        </div>
+      {% elif mode == "signup" %}
+        <h1>JOIN THE<br><span>CREW.</span></h1>
+        <p class="account-intro">Create your player account, then sign in to join the club.</p>
+      {% elif mode == "founder-verification" %}
+        <h1>VERIFY THE<br><span>FOUNDER.</span></h1>
+        <p class="account-intro">Enter the one-time code sent to {{ verification_email }} to enable founder-only schedule controls.</p>
+      {% else %}
+        <h1>WELCOME<br><span>BACK.</span></h1>
+        <p class="account-intro">Sign in with your player account to apply and RSVP.</p>
+      {% endif %}
+
+      {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+          <div class="account-flashes" aria-live="polite">
+            {% for category, message in messages %}
+              <p class="flash flash-{{ category }}">{{ message }}</p>
+            {% endfor %}
+          </div>
+        {% endif %}
+      {% endwith %}
+
+      {% if mode == "signup" %}
+        <form class="account-form" action="{{ url_for('account_signup') }}" data-api-url="{{ url_for('api_signup') }}" method="post" data-account-form="signup">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label for="email">EMAIL ADDRESS</label>
+          <input id="email" name="email" type="email" maxlength="254" autocomplete="email" placeholder="you@example.com" required>
+          <label for="gamer_tag">CPM2 GAMER TAG</label>
+          <input id="gamer_tag" name="gamer_tag" maxlength="24" autocomplete="nickname" placeholder="e.g. midnight.driver" required>
+          <label for="go_to_ride">GO-TO RIDE</label>
+          <input id="go_to_ride" name="go_to_ride" maxlength="40" placeholder="e.g. Nissan Silvia S15" required>
+          <label for="password">PASSWORD</label>
+          <input id="password" name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" placeholder="At least 12 characters" required>
+          <label for="confirm_password">CONFIRM PASSWORD</label>
+          <input id="confirm_password" name="confirm_password" type="password" minlength="12" maxlength="128" autocomplete="new-password" placeholder="Enter the same password again" required>
+          <button class="button button-lime" type="submit">CREATE PLAYER ACCOUNT <span>↗</span></button>
+        </form>
+        <p class="account-status" role="status" aria-live="polite" hidden></p>
+        <p class="account-switch">Already signed up? <a href="{{ url_for('account_login_page') }}">Sign in</a></p>
+        <small>Your password is securely hashed and never sent by email.</small>
+      {% elif mode == "login" %}
+        <form class="account-form" action="{{ url_for('account_login') }}" data-api-url="{{ url_for('api_signin') }}" method="post" data-account-form="signin">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label for="email">EMAIL ADDRESS</label>
+          <input id="email" name="email" type="email" maxlength="254" autocomplete="email" placeholder="you@example.com" required>
+          <label for="password">PASSWORD</label>
+          <input id="password" name="password" type="password" maxlength="128" autocomplete="current-password" required>
+          <button class="button button-lime" type="submit">SIGN IN <span>↗</span></button>
+        </form>
+        <p class="account-status" role="status" aria-live="polite" hidden></p>
+        <p class="account-switch"><a href="{{ url_for('account_signup_page') }}">Create an account</a></p>
+      {% elif mode == "founder-verification" %}
+        <form class="account-form" action="{{ url_for('founder_verification') }}" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label for="verification_code">ONE-TIME VERIFICATION CODE</label>
+          <input id="verification_code" name="verification_code" type="text" maxlength="128" autocomplete="one-time-code" spellcheck="false">
+          <button class="button button-lime" type="submit" name="action" value="verify">VERIFY EMAIL <span>↗</span></button>
+          <button class="button account-choice-secondary" type="submit" name="action" value="resend">RESEND CODE</button>
+        </form>
+      {% endif %}
+    </section>
+  </main>
+  {% if mode in ("signup", "login") %}
+    <script defer src="{{ url_for('static', filename='account.js') }}"></script>
+  {% endif %}
+</body>
+</html>
