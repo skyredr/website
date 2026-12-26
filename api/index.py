@@ -14,6 +14,14 @@ class VercelRewritePathMiddleware:
         self.wsgi_app = wsgi_app
 
     def __call__(self, environ, start_response):
+        environ.setdefault(
+            "vercel.original_path_info",
+            environ.get("PATH_INFO", ""),
+        )
+        environ.setdefault(
+            "vercel.original_query_string",
+            environ.get("QUERY_STRING", ""),
+        )
         query_items = parse_qsl(
             environ.get("QUERY_STRING", ""),
             keep_blank_values=True,

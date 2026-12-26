@@ -1240,6 +1240,25 @@ def health_check():
     return {"status": "ok"}
 
 
+@app.errorhandler(404)
+def log_not_found(error):
+    environ = request.environ
+    route = request.url_rule.rule if request.url_rule is not None else None
+    endpoint = request.endpoint
+    app.logger.warning(
+        "404 method=%s original_PATH_INFO=%r original_QUERY_STRING=%r "
+        "PATH_INFO=%r QUERY_STRING=%r matched_route=%r endpoint=%r",
+        request.method,
+        environ.get("vercel.original_path_info", environ.get("PATH_INFO", "")),
+        environ.get("vercel.original_query_string", environ.get("QUERY_STRING", "")),
+        environ.get("PATH_INFO", ""),
+        environ.get("QUERY_STRING", ""),
+        route,
+        endpoint,
+    )
+    return error
+
+
 @app.get("/api/events")
 def api_events():
     with get_db() as connection:

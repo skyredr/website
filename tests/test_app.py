@@ -236,6 +236,51 @@ class ClubAppTests(unittest.TestCase):
                     endpoint, _ = adapter.match(path, method=method)
                     self.assertEqual(endpoint, rule.endpoint)
 
+    def test_template_endpoints_and_static_assets_exist(self):
+        template_directory = site.BASE_DIR / "templates"
+        for template_path in template_directory.glob("*.html"):
+            template = template_path.read_text(encoding="utf-8")
+            endpoints = re.findall(r"url_for\(['\"]([^'\"]+)", template)
+            assets = re.findall(
+                r"url_for\(['\"]static['\"],\s*filename=['\"]([^'\"]+)",
+                template,
+            )
+            fragments = re.findall(r"href=['\"]#([^'\"]*)", template)
+            element_ids = set(
+                re.findall(r"\bid=['\"]([^'\"]+)", template)
+            )
+
+            for endpoint in endpoints:
+                with self.subTest(template=template_path.name, endpoint=endpoint):
+                    self.assertIn(endpoint, site.app.view_functions)
+            for asset in assets:
+                with self.subTest(template=template_path.name, asset=asset):
+                    self.assertTrue((site.BASE_DIR / "static" / asset).is_file())
+            for fragment in fragments:
+                if fragment:
+                    with self.subTest(template=template_path.name, fragment=fragment):
+                        self.assertIn(fragment, element_ids)
+
+    def test_vercel_404_logs_incoming_and_restored_paths(self):
+        entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
+        runpy.run_path(str(entrypoint))
+
+        with self.assertLogs(site.app.logger, level="WARNING") as captured:
+            response = self.client.get(
+                "/api/index?__vercel_original_path=%2Fnot-a-route&probe=1"
+            )
+
+        self.assertEqual(response.status_code, 404)
+        log_output = "\n".join(captured.output)
+        self.assertIn("original_PATH_INFO='/api/index'", log_output)
+        self.assertIn(
+            "original_QUERY_STRING='__vercel_original_path=%2Fnot-a-route&probe=1'",
+            log_output,
+        )
+        self.assertIn("PATH_INFO='/not-a-route'", log_output)
+        self.assertIn("QUERY_STRING='probe=1'", log_output)
+        self.assertIn("matched_route=None", log_output)
+
     def test_vercel_sqlite_default_uses_tmp_without_import_initialization(self):
         entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
         command = (
