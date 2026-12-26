@@ -177,7 +177,10 @@ class ClubAppTests(unittest.TestCase):
         self.assertEqual(trailing_api.status_code, 200)
         self.assertEqual(len(trailing_api.json), len(site.EVENTS))
         self.assertEqual(self.client.get("/account/login/").status_code, 200)
-        self.assertEqual(self.client.get("/healthz/").status_code, 200)
+        health = self.client.get("/healthz/")
+        self.assertEqual(health.status_code, 200)
+        self.assertIn("deployment_commit", health.json)
+        self.assertIn("wsgi_wrapper", health.json)
 
         rewritten_static = self.client.get(
             "/api/index?__vercel_original_path=%2Fstatic%2Fstyles.css"
@@ -193,6 +196,12 @@ class ClubAppTests(unittest.TestCase):
         self.assertEqual(rewritten_favicon.status_code, 200)
         self.assertEqual(rewritten_favicon.mimetype, "image/svg+xml")
         rewritten_favicon.close()
+
+        with patch.object(Path, "is_file", return_value=False):
+            missing_favicon = self.client.get(
+                "/api/index?__vercel_original_path=%2Ffavicon.ico"
+            )
+        self.assertEqual(missing_favicon.status_code, 204)
 
         api_with_original_path_query = self.client.get(
             "/api/events?__vercel_original_path=%2F"
@@ -415,7 +424,9 @@ class ClubAppTests(unittest.TestCase):
     def test_health_static_assets_and_public_event_view(self):
         health = self.client.get("/healthz")
         self.assertEqual(health.status_code, 200)
-        self.assertEqual(health.json, {"status": "ok"})
+        self.assertEqual(health.json["status"], "ok")
+        self.assertIn("deployment_commit", health.json)
+        self.assertIn("wsgi_wrapper", health.json)
         static_response = self.client.get("/static/styles.css")
         self.assertEqual(static_response.status_code, 200)
         self.assertIn(b"#f1f2f5", static_response.data)

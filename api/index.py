@@ -1,6 +1,6 @@
 import sys
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, unquote, urlencode
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -22,10 +22,8 @@ class VercelRewritePathMiddleware:
             "vercel.original_query_string",
             environ.get("QUERY_STRING", ""),
         )
-        query_items = parse_qsl(
-            environ.get("QUERY_STRING", ""),
-            keep_blank_values=True,
-        )
+        query_string = environ.get("QUERY_STRING", "")
+        query_items = parse_qsl(query_string, keep_blank_values=True)
         function_prefix = "/api/index"
         path_info = environ.get("PATH_INFO", "")
         script_name = environ.get("SCRIPT_NAME", "")
@@ -40,11 +38,11 @@ class VercelRewritePathMiddleware:
             or combined_path.rstrip("/") == function_prefix
             or combined_path.startswith(function_prefix + "/")
         )
-        original_paths = [
-            value
-            for key, value in query_items
-            if key == "__vercel_original_path"
-        ]
+        original_paths = []
+        for part in query_string.split("&"):
+            key, _, value = part.partition("=")
+            if unquote(key) == "__vercel_original_path":
+                original_paths.append(unquote(value))
         original_path = (
             original_paths[-1]
             if is_function_request and original_paths
@@ -99,6 +97,13 @@ class VercelRewritePathMiddleware:
             environ["PATH_INFO"] = "/"
         elif path_info.startswith(function_prefix + "/"):
             environ["PATH_INFO"] = path_info[len(function_prefix) :]
+
+        if (
+            environ.get("PATH_INFO", "").rstrip("/") == "/favicon.ico"
+            and not (PROJECT_ROOT / "static" / "favicon.svg").is_file()
+        ):
+            start_response("204 No Content", [("Content-Length", "0")])
+            return []
 
         return self.wsgi_app(environ, start_response)
 

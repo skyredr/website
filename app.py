@@ -1237,7 +1237,11 @@ def favicon():
 def health_check():
     with get_db() as connection:
         connection.execute("SELECT 1")
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "deployment_commit": os.environ.get("VERCEL_GIT_COMMIT_SHA", "unknown"),
+        "wsgi_wrapper": type(app.wsgi_app).__name__,
+    }
 
 
 @app.errorhandler(404)
