@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#000000">
   <meta name="description" content="Player account access for Midnight Suki Society.">
-  <title>{% if mode == "choice" %}Sign In or Sign Up{% elif mode == "signup" %}Create Account{% elif mode == "founder-verification" %}Verify Founder Email{% else %}Sign In{% endif %} — Midnight Suki Society</title>
+  <title>{% if mode == "choice" %}Sign In or Sign Up{% elif mode == "signup" %}Create Account{% elif mode == "password-reset" %}Reset Password{% else %}Sign In{% endif %} — Midnight Suki Society</title>
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
   <script src="{{ url_for('static', filename='theme.js') }}"></script>
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
@@ -33,9 +33,9 @@
       {% elif mode == "signup" %}
         <h1>JOIN THE<br><span>CREW.</span></h1>
         <p class="account-intro">Create your player account, then sign in to join the club.</p>
-      {% elif mode == "founder-verification" %}
-        <h1>VERIFY THE<br><span>FOUNDER.</span></h1>
-        <p class="account-intro">Enter the one-time code sent to {{ verification_email }} to enable founder-only schedule controls.</p>
+      {% elif mode == "password-reset" %}
+        <h1>RESET YOUR<br><span>PASSWORD.</span></h1>
+        <p class="account-intro">Request a one-time code by email, then use it to choose a new password.</p>
       {% else %}
         <h1>WELCOME<br><span>BACK.</span></h1>
         <p class="account-intro">Sign in with your player account to apply and RSVP.</p>
@@ -79,15 +79,30 @@
           <button class="button button-lime" type="submit">SIGN IN <span>↗</span></button>
         </form>
         <p class="account-status" role="status" aria-live="polite" hidden></p>
+        <p class="account-switch"><a href="{{ url_for('account_password_reset_page') }}">Forgot your password?</a></p>
         <p class="account-switch"><a href="{{ url_for('account_signup_page') }}">Create an account</a></p>
-      {% elif mode == "founder-verification" %}
-        <form class="account-form" action="{{ url_for('founder_verification') }}" method="post">
+      {% elif mode == "password-reset" %}
+        <form class="account-form" action="{{ url_for('account_password_reset') }}" method="post">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <label for="verification_code">ONE-TIME VERIFICATION CODE</label>
-          <input id="verification_code" name="verification_code" type="text" maxlength="128" autocomplete="one-time-code" spellcheck="false">
-          <button class="button button-lime" type="submit" name="action" value="verify">VERIFY EMAIL <span>↗</span></button>
-          <button class="button account-choice-secondary" type="submit" name="action" value="resend">RESEND CODE</button>
+          <input type="hidden" name="action" value="request">
+          <label for="reset_request_email">EMAIL ADDRESS</label>
+          <input id="reset_request_email" name="email" type="email" maxlength="254" autocomplete="email" required>
+          <button class="button button-lime" type="submit">SEND RESET CODE <span>↗</span></button>
         </form>
+        <form class="account-form" action="{{ url_for('account_password_reset') }}" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="action" value="reset">
+          <label for="reset_email">EMAIL ADDRESS</label>
+          <input id="reset_email" name="email" type="email" maxlength="254" autocomplete="email" required>
+          <label for="reset_code">ONE-TIME RESET CODE</label>
+          <input id="reset_code" name="reset_code" type="text" maxlength="128" autocomplete="one-time-code" spellcheck="false" required>
+          <label for="new_password">NEW PASSWORD</label>
+          <input id="new_password" name="new_password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
+          <label for="confirm_password">CONFIRM NEW PASSWORD</label>
+          <input id="confirm_password" name="confirm_password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
+          <button class="button button-lime" type="submit">RESET PASSWORD <span>↗</span></button>
+        </form>
+        <p class="account-switch"><a href="{{ url_for('account_login_page') }}">Back to sign in</a></p>
       {% endif %}
     </section>
   </main>

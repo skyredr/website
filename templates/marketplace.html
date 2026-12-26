@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f5f6">
+  <meta name="description" content="Browse and list community CPM 2 car builds.">
+  <title>CPM 2 Garage — Midnight Suki Society</title>
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
+  <script src="{{ url_for('static', filename='theme.js') }}"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,500;0,600;0,700;1,500;1,600;1,700&family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  <script defer src="{{ url_for('static', filename='marketplace.js') }}"></script>
+</head>
+<body class="marketplace-page">
+  <div class="market-utility">
+    <div class="market-utility-inner">
+      <span>MIDNIGHT SUKI / CPM 2 GARAGE</span>
+      <span>PLAYER-TO-PLAYER LISTINGS</span>
+      <a href="{{ url_for('membership_page') }}">A CLUB FOR EVERY KIND OF DRIVER <span aria-hidden="true">↗</span></a>
+    </div>
+  </div>
+
+  <header class="site-header marketplace-header">
+    <a class="brand marketplace-brand" href="{{ url_for('auth_home') }}" aria-label="Midnight Suki Society home">
+      <img class="brand-logo" src="{{ url_for('static', filename='midnight-suki-logo.jpeg') }}" alt="">
+      <span>MIDNIGHT SUKI<br><strong>CPM 2 GARAGE</strong></span>
+    </a>
+    {% include "_primary_nav.html" %}
+    <div class="market-header-actions">
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">DARK MODE</button>
+      <a href="{{ url_for('membership_page') }}">JOIN THE CLUB <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+
+  <main class="marketplace-main">
+    <div class="market-intent-wrap">
+      <div class="market-intents" role="group" aria-label="Marketplace actions">
+        <a class="market-intent-link is-active" href="#market-listings">BROWSE CARS</a>
+        {% if session.get("member_account_id") %}
+          <a class="market-intent-link" href="#sell-listing">LIST YOUR BUILD</a>
+        {% else %}
+          <a class="market-intent-link" href="{{ url_for('account_login_page') }}">SIGN IN TO SELL</a>
+        {% endif %}
+      </div>
+      <form class="market-quick-search" role="search" data-market-search-form>
+        <label class="sr-only" for="market-quick-search">Search CPM 2 listings</label>
+        <input id="market-quick-search" type="search" placeholder="Search builds or sellers" data-market-search>
+        <button type="submit" aria-label="Search listings">⌕</button>
+      </form>
+    </div>
+
+    {% for category, message in get_flashed_messages(with_categories=true) %}
+      <div class="market-flash market-flash-{{ category }}" role="status">{{ message }}</div>
+    {% endfor %}
+
+    {% if not persistent_marketplace %}
+      <div class="market-flash market-flash-error" role="status">
+        Vercel needs a persistent PostgreSQL DATABASE_URL to save marketplace listings.
+      </div>
+    {% endif %}
+
+    <section class="market-hero market-game-hero" aria-labelledby="market-hero-title">
+      <div class="market-hero-copy">
+        <p class="market-eyebrow"><span></span> COMMUNITY CAR MARKET</p>
+        <h1 id="market-hero-title">Your CPM 2 build.<br><em>Your asking price.</em></h1>
+        <p class="market-hero-description">A player-to-player garage for Car Parking Multiplayer 2. Browse member builds or sign in to list your own car and set its price.</p>
+        <form class="market-hero-search" role="search" data-market-search-form>
+          <label class="sr-only" for="market-hero-search">Search CPM 2 listings</label>
+          <span aria-hidden="true">⌕</span>
+          <input id="market-hero-search" type="search" placeholder="Search car name, build or gamer tag" data-market-search>
+          <button type="submit">SEARCH BUILDS <span aria-hidden="true">↗</span></button>
+        </form>
+        <div class="market-game-notes">
+          <span>NO SAMPLE INVENTORY</span>
+          <span>NO PHOTO UPLOADS YET</span>
+          <span>MEMBER LISTINGS</span>
+        </div>
+      </div>
+      <div class="market-game-art" aria-label="CPM 2 community garage">
+        <span class="market-game-art-kicker">MIDNIGHT SUKI SOCIETY</span>
+        <div class="market-game-art-mark" aria-hidden="true">CPM<br><strong>2</strong></div>
+        <div class="market-game-art-lines" aria-hidden="true"></div>
+        <strong class="market-game-art-title">BUILD IT.<br>PRICE IT.<br>PASS IT ON.</strong>
+        <span class="market-game-art-count">{{ listings|length }} LIVE LISTINGS</span>
+      </div>
+    </section>
+
+    <section class="market-listings" id="market-listings" aria-labelledby="listings-title">
+      <div class="market-section-heading market-listings-heading">
+        <div>
+          <p class="market-eyebrow"><span></span> PLAYER-TO-PLAYER GARAGE</p>
+          <h2 id="listings-title">Community <em>builds.</em></h2>
+        </div>
+        <p class="market-listing-disclaimer">Prices are set by sellers. Confirm the build and trade details with the seller before paying.</p>
+      </div>
+      <p class="market-results-count" data-results-count role="status" aria-live="polite">
+        {{ listings|length }} {{ "listing" if listings|length == 1 else "listings" }}
+      </p>
+
+      {% if listings %}
+        <div class="market-listing-grid" data-listing-grid>
+          {% for listing in listings %}
+            <article class="market-listing-card market-game-listing" data-listing
+              data-search="{{ listing['title'] }} {{ listing['description'] }} {{ listing['gamer_tag'] }} {{ listing['country'] }} {{ listing['currency'] }}">
+              <div class="market-game-listing-art" aria-hidden="true">
+                <span>CPM 2 / COMMUNITY BUILD</span>
+                <strong>{{ "%02d"|format(loop.index) }}</strong>
+              </div>
+              <div class="market-listing-content">
+                <div class="market-listing-meta"><span>SELLER / {{ listing["gamer_tag"] }}</span><span>{{ listing["country"] }}</span></div>
+                <h3>{{ listing["title"] }}</h3>
+                <p class="market-game-description">{{ listing["description"] }}</p>
+                <div class="market-listing-price">
+                  <span>ASKING PRICE<b>{{ listing["currency"] }}</b></span>
+                  <strong>{{ listing["display_price"] }}</strong>
+                </div>
+                <a class="market-contact-link" href="mailto:{{ listing['contact_email'] }}">CONTACT {{ listing["gamer_tag"] }} <span aria-hidden="true">↗</span></a>
+              </div>
+            </article>
+          {% endfor %}
+        </div>
+        <p class="market-no-results" data-no-results hidden>No CPM 2 listings match that search. Try a different name or gamer tag.</p>
+      {% else %}
+        <div class="market-empty-state" data-empty-state>
+          <span class="market-empty-mark" aria-hidden="true">+</span>
+          <p class="market-eyebrow"><span></span> GARAGE OPEN</p>
+          <h3>No builds listed yet.</h3>
+          <p>Be the first to post a CPM 2 car, add your asking price, and let other players contact you.</p>
+          {% if session.get("member_account_id") %}
+            <a class="market-primary-button" href="#sell-listing">LIST YOUR BUILD <span aria-hidden="true">↗</span></a>
+          {% else %}
+            <a class="market-primary-button" href="{{ url_for('account_login_page') }}">SIGN IN TO LIST A BUILD <span aria-hidden="true">↗</span></a>
+          {% endif %}
+        </div>
+      {% endif %}
+    </section>
+
+    <section class="market-sell-section" id="sell-listing" aria-labelledby="sell-listing-title">
+      {% if session.get("member_account_id") %}
+        <div class="market-sell-intro">
+          <p class="market-eyebrow"><span></span> YOUR BUILD, YOUR TERMS</p>
+          <h2 id="sell-listing-title">List a CPM 2 <em>car.</em></h2>
+          <p>Listings publish right away. Photos are not supported yet; describe your build so buyers know what you’re offering.</p>
+        </div>
+        <form class="market-listing-form" action="{{ url_for('create_marketplace_listing') }}" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label>
+            <span>CAR / BUILD NAME</span>
+            <input name="title" type="text" maxlength="80" required placeholder="e.g. Skyline GT-R custom build">
+          </label>
+          <label>
+            <span>COUNTRY</span>
+            <select name="country" data-country-select required>
+              <option value="">Choose country</option>
+              {% for country, default_currency in marketplace_countries %}
+                <option value="{{ country }}" data-default-currency="{{ default_currency }}">{{ country }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="market-form-wide" data-other-country-field hidden>
+            <span>COUNTRY / REGION</span>
+            <input name="other_country" data-other-country-input type="text" maxlength="80" placeholder="Enter your country or region">
+          </label>
+          <label>
+            <span>PRICE CURRENCY</span>
+            <select name="currency" data-currency-select required>
+              <option value="">Choose currency</option>
+              {% for currency in marketplace_currencies %}
+                <option value="{{ currency }}">{{ currency }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>
+            <span>ASKING PRICE</span>
+            <input name="price_amount" type="number" min="0.01" max="999999999" step="0.01" required placeholder="0.00">
+          </label>
+          <label class="market-form-wide">
+            <span>BUILD DETAILS</span>
+            <textarea name="description" maxlength="500" rows="4" required placeholder="Describe the car, upgrades, condition, and anything a buyer should know."></textarea>
+          </label>
+          <label class="market-form-wide">
+            <span>PUBLIC CONTACT EMAIL</span>
+            <input name="contact_email" type="email" maxlength="254" value="{{ session.get('user_email', '') }}" required>
+            <small>This email will be visible to everyone on this listing. Use a contact address you are comfortable sharing.</small>
+          </label>
+          <label class="market-public-consent market-form-wide">
+            <input type="checkbox" name="publish_email" required>
+            <span>I understand this contact email will be public on my listing.</span>
+          </label>
+          <button class="market-primary-button market-form-wide" type="submit">PUBLISH LISTING <span aria-hidden="true">↗</span></button>
+        </form>
+      {% else %}
+        <div class="market-sell-intro">
+          <p class="market-eyebrow"><span></span> SELLER ACCESS</p>
+          <h2 id="sell-listing-title">Ready to list <em>your build?</em></h2>
+          <p>Sign in to publish a CPM 2 car listing. New listings are visible right away.</p>
+          <a class="market-primary-button" href="{{ url_for('account_login_page') }}">SIGN IN TO SELL <span aria-hidden="true">↗</span></a>
+        </div>
+      {% endif %}
+    </section>
+  </main>
+
+  <footer class="market-footer">
+    <a class="market-footer-brand" href="{{ url_for('auth_home') }}">MIDNIGHT SUKI SOCIETY <span>· CPM 2 COMMUNITY GARAGE</span></a>
+    <nav aria-label="Footer navigation">
+      <a href="{{ url_for('auth_home') }}">HOME</a>
+      <a href="{{ url_for('marketplace_page') }}">MARKETPLACE</a>
+      <a href="{{ url_for('events_page') }}">EVENTS</a>
+      <a href="{{ url_for('membership_page') }}">MEMBERSHIP</a>
+    </nav>
+    <small>Member listings. Sellers set their own prices and share their contact email.</small>
+  </footer>
+</body>
+</html>

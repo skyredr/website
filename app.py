@@ -8,6 +8,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from email.message import EmailMessage
 from functools import wraps
 from pathlib import Path
@@ -53,8 +54,59 @@ SMTP_SENDER_EMAIL = (
 )
 PASSWORD_MIN_LENGTH = 12
 APPLICATION_RATE_LIMIT = 3
-FOUNDER_VERIFICATION_TTL = timedelta(minutes=15)
+PASSWORD_RESET_TTL = timedelta(minutes=15)
+PASSWORD_RESET_RESEND_DELAY = timedelta(minutes=1)
 EVENT_CATEGORIES = ("CRUISE", "CAR MEET", "DRIVE", "MONTAGE")
+MARKETPLACE_COUNTRIES = (
+    ("Australia", "AUD"),
+    ("Brazil", "BRL"),
+    ("Canada", "CAD"),
+    ("China", "CNY"),
+    ("France", "EUR"),
+    ("Germany", "EUR"),
+    ("Hong Kong", "HKD"),
+    ("India", "INR"),
+    ("Indonesia", "IDR"),
+    ("Japan", "JPY"),
+    ("Malaysia", "MYR"),
+    ("Mexico", "MXN"),
+    ("New Zealand", "NZD"),
+    ("Philippines", "PHP"),
+    ("Singapore", "SGD"),
+    ("South Africa", "ZAR"),
+    ("South Korea", "KRW"),
+    ("Switzerland", "CHF"),
+    ("Thailand", "THB"),
+    ("United Arab Emirates", "AED"),
+    ("United Kingdom", "GBP"),
+    ("United States", "USD"),
+    ("Vietnam", "VND"),
+    ("Other", ""),
+)
+MARKETPLACE_CURRENCIES = (
+    "AED",
+    "AUD",
+    "BRL",
+    "CAD",
+    "CHF",
+    "CNY",
+    "EUR",
+    "GBP",
+    "HKD",
+    "IDR",
+    "INR",
+    "JPY",
+    "KRW",
+    "MYR",
+    "MXN",
+    "NZD",
+    "PHP",
+    "SGD",
+    "THB",
+    "USD",
+    "VND",
+    "ZAR",
+)
 PREFERRED_ACTIVITIES = (
     "Cruises",
     "Car meets and showcases",
@@ -249,7 +301,11 @@ def initialize_database():
                 verification_token_hash TEXT UNIQUE,
                 verification_expires_at TEXT,
                 verification_sent_at TEXT,
+                password_reset_token_hash TEXT UNIQUE,
+                password_reset_expires_at TEXT,
+                password_reset_sent_at TEXT,
                 verified_at TEXT,
+                session_version INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT {timestamp_default}
             )
             """
@@ -259,10 +315,17 @@ def initialize_database():
             "verification_token_hash",
             "verification_expires_at",
             "verification_sent_at",
+            "password_reset_token_hash",
+            "password_reset_expires_at",
+            "password_reset_sent_at",
             "verified_at",
         ):
             if column not in account_columns:
                 connection.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+        if "session_version" not in account_columns:
+            connection.execute(
+                "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0"
+            )
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS app_metadata (
@@ -282,22 +345,34 @@ def initialize_database():
                     "verification_token_hash",
                     "verification_expires_at",
                     "verification_sent_at",
+                    "password_reset_token_hash",
+                    "password_reset_expires_at",
+                    "password_reset_sent_at",
                     "verified_at",
                 ):
                     if column not in legacy_account_columns:
                         connection.execute(
                             f"ALTER TABLE member_accounts ADD COLUMN {column} TEXT"
                         )
+                if "session_version" not in legacy_account_columns:
+                    connection.execute(
+                        "ALTER TABLE member_accounts "
+                        "ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0"
+                    )
                 connection.execute(
                     """
                     INSERT INTO users (
                         id, user_email, gamer_tag, go_to_ride, password_hash,
                         verification_token_hash, verification_expires_at,
-                        verification_sent_at, verified_at, created_at
+                        verification_sent_at, password_reset_token_hash,
+                        password_reset_expires_at, password_reset_sent_at,
+                        verified_at, session_version, created_at
                     )
                     SELECT id, email, gamer_tag, favorite_car, password_hash,
                            verification_token_hash, verification_expires_at,
-                           verification_sent_at, verified_at, created_at
+                           verification_sent_at, password_reset_token_hash,
+                           password_reset_expires_at, password_reset_sent_at,
+                           verified_at, session_version, created_at
                     FROM member_accounts
                     WHERE TRUE
                     ON CONFLICT DO NOTHING
@@ -422,6 +497,28 @@ def initialize_database():
                 created_at TEXT NOT NULL DEFAULT {timestamp_default},
                 UNIQUE(event_id, gamer_tag)
             )
+            """
+        )
+        connection.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS marketplace_listings (
+                id {id_column},
+                account_id INTEGER NOT NULL,
+                gamer_tag {gamer_tag_value_column},
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                country TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                price_amount TEXT NOT NULL,
+                contact_email TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT {timestamp_default}
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_marketplace_listings_created_at
+            ON marketplace_listings(created_at, id)
             """
         )
         connection.execute(
@@ -575,6 +672,7 @@ def clear_member_session():
         "gamer_tag",
         "go_to_ride",
         "is_founder",
+        "session_version",
         "csrf_token",
     ):
         session.pop(key, None)
@@ -593,6 +691,7 @@ def sync_member_session(account):
     session["gamer_tag"] = account["gamer_tag"]
     session["go_to_ride"] = account["favorite_car"]
     session["is_founder"] = account["email"].casefold() == FOUNDER_EMAIL
+    session["session_version"] = account["session_version"]
 
 
 def member_required(view):
@@ -607,13 +706,16 @@ def member_required(view):
             account = connection.execute(
                 """
                 SELECT id, user_email AS email, gamer_tag,
-                       go_to_ride AS favorite_car, verified_at
+                       go_to_ride AS favorite_car, session_version
                 FROM users
                 WHERE id = ?
                 """,
                 (account_id,),
             ).fetchone()
-        if account is None:
+        if (
+            account is None
+            or session.get("session_version", 0) != account["session_version"]
+        ):
             clear_member_session()
             flash("Please sign in with a player account to continue.", "error")
             return redirect(url_for("account_login_page"))
@@ -636,7 +738,7 @@ def founder_required(view):
             account = connection.execute(
                 """
                 SELECT id, user_email AS email, gamer_tag,
-                       go_to_ride AS favorite_car, verified_at
+                       go_to_ride AS favorite_car, session_version
                 FROM users
                 WHERE id = ?
                 """,
@@ -644,9 +746,11 @@ def founder_required(view):
             ).fetchone()
         if (
             account is None
-            or account["email"].casefold() != FOUNDER_EMAIL
-            or account["verified_at"] is None
+            or session.get("session_version", 0) != account["session_version"]
         ):
+            clear_member_session()
+            return jsonify(error="Founder access required."), 403
+        if account["email"].casefold() != FOUNDER_EMAIL:
             return jsonify(error="Founder access required."), 403
 
         sync_member_session(account)
@@ -667,13 +771,16 @@ def api_member_required(view):
             account = connection.execute(
                 """
                 SELECT id, user_email AS email, gamer_tag,
-                       go_to_ride AS favorite_car, verified_at
+                       go_to_ride AS favorite_car, session_version
                 FROM users
                 WHERE id = ?
                 """,
                 (account_id,),
             ).fetchone()
-        if account is None:
+        if (
+            account is None
+            or session.get("session_version", 0) != account["session_version"]
+        ):
             clear_member_session()
             return jsonify(error="Your session expired. Please sign in again."), 401
 
@@ -781,25 +888,25 @@ def valid_email(email):
     )
 
 
-def issue_founder_verification(connection, account_id):
-    verification_code = secrets.token_urlsafe(32)
+def issue_password_reset(connection, account_id):
+    reset_code = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
     connection.execute(
         """
         UPDATE users
-        SET verification_token_hash = ?,
-            verification_expires_at = ?,
-            verification_sent_at = ?
+        SET password_reset_token_hash = ?,
+            password_reset_expires_at = ?,
+            password_reset_sent_at = ?
         WHERE id = ?
         """,
         (
-            hashlib.sha256(verification_code.encode("utf-8")).hexdigest(),
-            (now + FOUNDER_VERIFICATION_TTL).strftime("%Y-%m-%d %H:%M:%S"),
+            hashlib.sha256(reset_code.encode("utf-8")).hexdigest(),
+            (now + PASSWORD_RESET_TTL).strftime("%Y-%m-%d %H:%M:%S"),
             now.strftime("%Y-%m-%d %H:%M:%S"),
             account_id,
         ),
     )
-    return verification_code
+    return reset_code
 
 
 def normalize_application_payload(payload, account):
@@ -957,7 +1064,6 @@ def send_signup_email(
     signup_email: str,
     gamer_tag: str,
     favorite_car: str,
-    verification_code: str | None = None,
 ) -> None:
     message = EmailMessage()
     message["Subject"] = "New player account - Midnight Suki Society"
@@ -971,30 +1077,22 @@ def send_signup_email(
         f"Gamer tag: {gamer_tag}",
         f"Go-to ride: {favorite_car}",
     ]
-    if verification_code:
-        body.extend(
-            (
-                "",
-                "Founder email verification code (expires in 15 minutes):",
-                verification_code,
-            )
-        )
     message.set_content("\n".join(body))
 
     send_gmail_message(message)
 
 
-def send_founder_verification_email(verification_code: str) -> None:
+def send_password_reset_email(recipient_email: str, reset_code: str) -> None:
     message = EmailMessage()
-    message["Subject"] = "Founder email verification - Midnight Suki Society"
+    message["Subject"] = "Password reset - Midnight Suki Society"
     message["From"] = SMTP_SENDER_EMAIL
-    message["To"] = FOUNDER_EMAIL
+    message["To"] = recipient_email
     message.set_content(
         "\n".join(
             (
-                "Use this one-time code to verify the founder email for Midnight Suki Society:",
+                "Use this one-time code to reset your Midnight Suki Society password:",
                 "",
-                verification_code,
+                reset_code,
                 "",
                 "The code expires in 15 minutes. If you did not request it, ignore this email.",
             )
@@ -1226,6 +1324,127 @@ def auth_home():
     return redirect(url_for("home"))
 
 
+@app.get("/events")
+def events_page():
+    return redirect(url_for("home") + "#events")
+
+
+@app.get("/membership")
+def membership_page():
+    return redirect(url_for("home") + "#join")
+
+
+@app.get("/marketplace")
+def marketplace_page():
+    with get_db() as connection:
+        listings = connection.execute(
+            """
+            SELECT id, gamer_tag, title, description, country,
+                   currency, price_amount, contact_email, created_at
+            FROM marketplace_listings
+            ORDER BY id DESC
+            """
+        ).fetchall()
+    listings = [dict(listing) for listing in listings]
+    for listing in listings:
+        listing["display_price"] = (
+            f"{Decimal(listing['price_amount']):,.2f}"
+        )
+    return render_template(
+        "marketplace.html",
+        listings=listings,
+        marketplace_countries=MARKETPLACE_COUNTRIES,
+        marketplace_currencies=MARKETPLACE_CURRENCIES,
+        persistent_marketplace=not ON_VERCEL or USE_POSTGRES,
+        csrf_token=csrf_token(),
+    )
+
+
+@app.post("/marketplace/listings")
+@member_required
+def create_marketplace_listing():
+    if not valid_csrf_token():
+        flash("Your listing form expired. Reload the page and try again.", "error")
+        return redirect(url_for("marketplace_page"))
+
+    if ON_VERCEL and not USE_POSTGRES:
+        flash(
+            "Marketplace listings need a persistent PostgreSQL DATABASE_URL in "
+            "Vercel. Configure it before publishing a listing.",
+            "error",
+        )
+        return redirect(url_for("marketplace_page"))
+
+    title = request.form.get("title", "").strip()
+    description = request.form.get("description", "").strip()
+    country_choice = request.form.get("country", "").strip()
+    country = (
+        request.form.get("other_country", "").strip()
+        if country_choice == "Other"
+        else country_choice
+    )
+    currency = request.form.get("currency", "").strip().upper()
+    price_amount = request.form.get("price_amount", "").strip()
+    contact_email = request.form.get("contact_email", "").strip().casefold()
+    allowed_countries = {name for name, _ in MARKETPLACE_COUNTRIES} - {"Other"}
+    valid_country = (
+        country_choice in allowed_countries
+        or (
+            country_choice == "Other"
+            and 1 <= len(country) <= 80
+            and not any(ord(character) < 32 or ord(character) == 127 for character in country)
+        )
+    )
+
+    try:
+        price = Decimal(price_amount)
+    except InvalidOperation:
+        price = Decimal("0")
+
+    if (
+        not title
+        or len(title) > 80
+        or not description
+        or len(description) > 500
+        or not valid_country
+        or currency not in MARKETPLACE_CURRENCIES
+        or not re.fullmatch(r"(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?", price_amount)
+        or price <= 0
+        or not valid_email(contact_email)
+        or request.form.get("publish_email") != "on"
+    ):
+        flash(
+            "Check the car name, description, country, currency, price, and public "
+            "contact email.",
+            "error",
+        )
+        return redirect(url_for("marketplace_page"))
+
+    with get_db() as connection:
+        connection.execute(
+            """
+            INSERT INTO marketplace_listings (
+                account_id, gamer_tag, title, description, country,
+                currency, price_amount, contact_email
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                g.member_account["id"],
+                g.member_account["gamer_tag"],
+                title,
+                description,
+                country,
+                currency,
+                format(price, "f"),
+                contact_email,
+            ),
+        )
+
+    flash("Your CPM 2 car listing is live.", "success")
+    return redirect(url_for("marketplace_page"))
+
+
 @app.get("/favicon.ico")
 @app.get("/favicon.png")
 @app.get("/favicon.svg")
@@ -1387,13 +1606,16 @@ def home():
             row = connection.execute(
                 """
                 SELECT id, user_email AS email, gamer_tag,
-                       go_to_ride AS favorite_car, verified_at
+                       go_to_ride AS favorite_car, session_version
                 FROM users
                 WHERE id = ?
                 """,
                 (account_id,),
             ).fetchone()
-            if row:
+            if (
+                row
+                and session.get("session_version", 0) == row["session_version"]
+            ):
                 member_account = dict(row)
                 sync_member_session(row)
             else:
@@ -1403,12 +1625,6 @@ def home():
     founder_account = bool(
         member_account
         and member_account["email"].casefold() == FOUNDER_EMAIL
-        and member_account["verified_at"] is not None
-    )
-    founder_verification_required = bool(
-        member_account
-        and member_account["email"].casefold() == FOUNDER_EMAIL
-        and member_account["verified_at"] is None
     )
     return render_template(
         "index.html",
@@ -1421,7 +1637,6 @@ def home():
         csrf_token=csrf_token(),
         founders=FOUNDERS,
         founder_account=founder_account,
-        founder_verification_required=founder_verification_required,
         event_categories=EVENT_CATEGORIES,
     )
 
@@ -1487,6 +1702,13 @@ def process_signup(api_request):
             "Passwords must match and contain at least 12 characters."
         )
 
+    if email == FOUNDER_EMAIL:
+        return reject(
+            "The founder email is reserved. Sign in to the existing founder account.",
+            409,
+            "account_login_page",
+        )
+
     with get_db() as connection:
         existing_email = connection.execute(
             "SELECT 1 FROM users WHERE LOWER(user_email) = LOWER(?)",
@@ -1511,57 +1733,28 @@ def process_signup(api_request):
     if existing_gamer_tag:
         return reject("That gamer tag is already in use. Choose another tag.", 409)
 
-    is_founder_email = email == FOUNDER_EMAIL
-    founder_verification_code = None
-    verified_at = (
-        None
-        if is_founder_email
-        else datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    )
     try:
         with get_db() as connection:
-            cursor = connection.execute(
+            connection.execute(
                 """
                 INSERT INTO users
-                    (user_email, gamer_tag, go_to_ride, password_hash, verified_at)
-                VALUES (?, ?, ?, ?, ?)
-                RETURNING id
+                    (user_email, gamer_tag, go_to_ride, password_hash)
+                VALUES (?, ?, ?, ?)
                 """,
                 (
                     email,
                     gamer_tag,
                     go_to_ride,
                     generate_password_hash(password),
-                    verified_at,
                 ),
             )
-            account_id = cursor.fetchone()["id"]
-            if is_founder_email:
-                founder_verification_code = issue_founder_verification(
-                    connection,
-                    account_id,
-                )
     except DATABASE_INTEGRITY_ERROR_TYPES:
         return reject("That email or gamer tag is already registered.", 409)
 
-    email_sent = True
-    if founder_verification_code:
-        success_message = (
-            "Your account is ready. Sign in and verify the founder email "
-            "to enable founder controls."
-        )
-    else:
-        success_message = "Your account is ready. Sign in to continue."
+    success_message = "Your account is ready. Sign in to continue."
     try:
-        if founder_verification_code:
-            send_signup_email(
-                email,
-                gamer_tag,
-                go_to_ride,
-                founder_verification_code,
-            )
-        else:
-            send_signup_email(email, gamer_tag, go_to_ride)
+        send_signup_email(email, gamer_tag, go_to_ride)
+        email_sent = True
     except RuntimeError:
         email_sent = False
         app.logger.error("Signup email is unavailable: GMAIL_APP_PASSWORD is not configured.")
@@ -1578,7 +1771,7 @@ def process_signup(api_request):
         return jsonify(
             message=success_message,
             email_sent=email_sent,
-            verification_required=bool(founder_verification_code),
+            verification_required=False,
             sign_in_url=url_for("account_login_page"),
         ), 201
     flash(success_message, "success" if email_sent else "error")
@@ -1600,6 +1793,170 @@ def account_login_page():
     if session.get("member_account_id") is not None:
         return redirect(url_for("home"))
     return render_template("account.html", mode="login", csrf_token=csrf_token())
+
+
+@app.get("/account/password-reset")
+def account_password_reset_page():
+    return render_template(
+        "account.html",
+        mode="password-reset",
+        csrf_token=csrf_token(),
+    )
+
+
+@app.post("/account/password-reset")
+def account_password_reset():
+    if not valid_csrf_token():
+        flash("Your password reset form expired. Reload the page and try again.", "error")
+        return redirect(url_for("account_password_reset_page"))
+
+    action = request.form.get("action")
+    if action == "request":
+        email = request.form.get("email", "")
+        reset_code = None
+        reset_account_id = None
+        if isinstance(email, str):
+            email = email.strip().casefold()
+            if valid_email(email):
+                now = datetime.now(timezone.utc)
+                with get_db() as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    account = connection.execute(
+                        """
+                        SELECT id, user_email AS email, password_reset_sent_at
+                        FROM users
+                        WHERE user_email = ?
+                        """,
+                        (email,),
+                    ).fetchone()
+                    if account is not None:
+                        sent_at = account["password_reset_sent_at"]
+                        last_sent = None
+                        if sent_at:
+                            try:
+                                last_sent = datetime.strptime(
+                                    sent_at, "%Y-%m-%d %H:%M:%S"
+                                ).replace(tzinfo=timezone.utc)
+                            except ValueError:
+                                last_sent = None
+                        if (
+                            last_sent is None
+                            or now - last_sent >= PASSWORD_RESET_RESEND_DELAY
+                        ):
+                            reset_account_id = account["id"]
+                            reset_code = issue_password_reset(
+                                connection,
+                                reset_account_id,
+                            )
+
+        if reset_code and reset_account_id is not None:
+            reset_delivery_failed = False
+            try:
+                send_password_reset_email(email, reset_code)
+            except RuntimeError:
+                app.logger.error(
+                    "Password reset email is unavailable because email is not configured."
+                )
+                reset_delivery_failed = True
+            except (OSError, smtplib.SMTPException):
+                app.logger.exception("Unable to send a password reset email.")
+                reset_delivery_failed = True
+            if reset_delivery_failed:
+                with get_db() as connection:
+                    connection.execute(
+                        """
+                        UPDATE users
+                        SET password_reset_token_hash = NULL,
+                            password_reset_expires_at = NULL,
+                            password_reset_sent_at = NULL
+                        WHERE id = ? AND password_reset_token_hash = ?
+                        """,
+                        (
+                            reset_account_id,
+                            hashlib.sha256(reset_code.encode("utf-8")).hexdigest(),
+                        ),
+                    )
+
+        flash(
+            "If an account exists for that email, a password reset code will be sent.",
+            "success",
+        )
+        return redirect(url_for("account_password_reset_page"))
+
+    if action != "reset":
+        flash("Choose a password reset action and try again.", "error")
+        return redirect(url_for("account_password_reset_page"))
+
+    email = request.form.get("email", "")
+    reset_code = request.form.get("reset_code", "").strip()
+    new_password = request.form.get("new_password", "")
+    confirm_password = request.form.get("confirm_password", "")
+    if not all(
+        isinstance(value, str)
+        for value in (email, reset_code, new_password, confirm_password)
+    ):
+        flash("Complete all password reset fields.", "error")
+        return redirect(url_for("account_password_reset_page"))
+
+    email = email.strip().casefold()
+    if (
+        not valid_email(email)
+        or not reset_code
+        or len(reset_code) > 128
+        or len(new_password) < PASSWORD_MIN_LENGTH
+        or len(new_password) > 128
+        or new_password != confirm_password
+    ):
+        flash(
+            "Enter a valid email and reset code, and matching passwords of at least 12 characters.",
+            "error",
+        )
+        return redirect(url_for("account_password_reset_page"))
+
+    now_text = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    reset = False
+    with get_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        account = connection.execute(
+            """
+            SELECT id, password_reset_token_hash, password_reset_expires_at,
+                   session_version
+            FROM users
+            WHERE user_email = ?
+            """,
+            (email,),
+        ).fetchone()
+        if (
+            account
+            and account["password_reset_token_hash"]
+            and account["password_reset_expires_at"]
+            and account["password_reset_expires_at"] > now_text
+            and secrets.compare_digest(
+                hashlib.sha256(reset_code.encode("utf-8")).hexdigest(),
+                account["password_reset_token_hash"],
+            )
+        ):
+            connection.execute(
+                """
+                UPDATE users
+                SET password_hash = ?,
+                    password_reset_token_hash = NULL,
+                    password_reset_expires_at = NULL,
+                    password_reset_sent_at = NULL,
+                    session_version = session_version + 1
+                WHERE id = ?
+                """,
+                (generate_password_hash(new_password), account["id"]),
+            )
+            reset = True
+
+    if reset:
+        session.clear()
+        flash("Your password was reset. Sign in with your new password.", "success")
+        return redirect(url_for("account_login_page"))
+
+    flash("That email and reset code are invalid or expired.", "error")
+    return redirect(url_for("account_password_reset_page"))
 
 
 def process_signin(api_request):
@@ -1627,7 +1984,7 @@ def process_signin(api_request):
         account = connection.execute(
             """
             SELECT id, user_email AS email, gamer_tag,
-                   go_to_ride AS favorite_car, password_hash, verified_at
+                   go_to_ride AS favorite_car, password_hash, session_version
             FROM users
             WHERE user_email = ?
             """,
@@ -1645,17 +2002,8 @@ def process_signin(api_request):
         return redirect(url_for("account_login_page"))
 
     set_member_session(account)
-    redirect_url = (
-        url_for("founder_verification_page")
-        if account["email"].casefold() == FOUNDER_EMAIL
-        and account["verified_at"] is None
-        else url_for("home")
-    )
-    message = (
-        "Verify the founder email to enable founder controls."
-        if redirect_url == url_for("founder_verification_page")
-        else "Welcome back!"
-    )
+    redirect_url = url_for("home")
+    message = "Welcome back!"
     if api_request:
         return jsonify(message=message, redirect_url=redirect_url), 200
     flash(message, "success")
@@ -1670,129 +2018,6 @@ def api_signin():
 @app.post("/account/login")
 def account_login():
     return process_signin(api_request=False)
-
-
-@app.get("/account/founder-verification")
-@member_required
-def founder_verification_page():
-    account = g.member_account
-    if account["email"].casefold() != FOUNDER_EMAIL:
-        return redirect(url_for("home"))
-    if account["verified_at"] is not None:
-        return redirect(url_for("home"))
-    return render_template(
-        "account.html",
-        mode="founder-verification",
-        csrf_token=csrf_token(),
-        verification_email=account["email"],
-    )
-
-
-@app.post("/account/founder-verification")
-@member_required
-def founder_verification():
-    account = g.member_account
-    if not valid_csrf_token():
-        flash("Your verification form expired. Reload the page and try again.", "error")
-        return redirect(url_for("founder_verification_page"))
-    if account["email"].casefold() != FOUNDER_EMAIL:
-        return redirect(url_for("home"))
-    if account["verified_at"] is not None:
-        return redirect(url_for("home"))
-
-    if request.form.get("action") == "resend":
-        verification_code = None
-        now = datetime.now(timezone.utc)
-        with get_db() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            sent_row = connection.execute(
-                """
-                SELECT verification_sent_at
-                FROM users
-                WHERE id = ? AND verified_at IS NULL
-                """,
-                (account["id"],),
-            ).fetchone()
-            if sent_row is None:
-                return redirect(url_for("home"))
-            sent_at = sent_row["verification_sent_at"]
-            if sent_at:
-                try:
-                    last_sent = datetime.strptime(
-                        sent_at, "%Y-%m-%d %H:%M:%S"
-                    ).replace(tzinfo=timezone.utc)
-                except ValueError:
-                    last_sent = None
-                if last_sent and (now - last_sent).total_seconds() < 60:
-                    flash("Please wait a minute before requesting another code.", "error")
-                    return redirect(url_for("founder_verification_page"))
-            verification_code = issue_founder_verification(
-                connection,
-                account["id"],
-            )
-        try:
-            send_founder_verification_email(verification_code)
-        except RuntimeError:
-            app.logger.error(
-                "Founder verification email is unavailable because email is not configured."
-            )
-            flash("We couldn't send a verification code. Please try again later.", "error")
-        except (OSError, smtplib.SMTPException):
-            app.logger.exception("Unable to send a founder verification email.")
-            flash("We couldn't send a verification code. Please try again later.", "error")
-        else:
-            flash("A new verification code was sent to the founder inbox.", "success")
-        return redirect(url_for("founder_verification_page"))
-
-    submitted_code = request.form.get("verification_code", "").strip()
-    if not submitted_code or len(submitted_code) > 128:
-        flash("Enter the verification code from the founder inbox.", "error")
-        return redirect(url_for("founder_verification_page"))
-
-    now_text = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    verified = False
-    with get_db() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        verification = connection.execute(
-            """
-            SELECT verification_token_hash, verification_expires_at, verified_at
-            FROM users
-            WHERE id = ?
-            """,
-            (account["id"],),
-        ).fetchone()
-        if (
-            verification
-            and verification["verified_at"] is None
-            and verification["verification_token_hash"]
-            and verification["verification_expires_at"]
-            and verification["verification_expires_at"] > now_text
-        ):
-            submitted_hash = hashlib.sha256(
-                submitted_code.encode("utf-8")
-            ).hexdigest()
-            if secrets.compare_digest(
-                submitted_hash,
-                verification["verification_token_hash"],
-            ):
-                connection.execute(
-                    """
-                    UPDATE users
-                    SET verified_at = ?,
-                        verification_token_hash = NULL,
-                        verification_expires_at = NULL,
-                        verification_sent_at = NULL
-                    WHERE id = ?
-                    """,
-                    (now_text, account["id"]),
-                )
-                verified = True
-    if verified:
-        flash("Founder email verified. Founder controls are now enabled.", "success")
-        return redirect(url_for("home"))
-
-    flash("That code is invalid or expired. Request a new code and try again.", "error")
-    return redirect(url_for("founder_verification_page"))
 
 
 @app.post("/account/logout")

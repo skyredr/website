@@ -259,6 +259,138 @@ class ClubAppTests(unittest.TestCase):
                     endpoint, _ = adapter.match(path, method=method)
                     self.assertEqual(endpoint, rule.endpoint)
 
+    def test_marketplace_starts_empty_and_links_to_member_listing(self):
+        marketplace = self.client.get("/marketplace")
+        self.assertEqual(marketplace.status_code, 200)
+        self.assertIn(b"Your CPM 2 build.", marketplace.data)
+        self.assertIn(b"No builds listed yet.", marketplace.data)
+        self.assertIn(b"NO SAMPLE INVENTORY", marketplace.data)
+        self.assertNotIn(b"Honda Civic Type R", marketplace.data)
+        self.assertNotIn(b"Sample listings", marketplace.data)
+        self.assertIn(b"/static/marketplace.js", marketplace.data)
+        self.assertNotIn(b"data-search=", marketplace.data)
+        self.assertIn(b'href="/account/login">SIGN IN TO LIST A BUILD', marketplace.data)
+
+        homepage = self.client.get("/club")
+        self.assertIn(
+            b'href="/marketplace">VIEW CPM 2 MARKETPLACE',
+            homepage.data,
+        )
+        for path in ("/", "/marketplace", "/events", "/membership"):
+            self.assertIn(
+                f'href="{path}"'.encode(),
+                marketplace.data,
+            )
+
+        events = self.client.get("/events")
+        self.assertEqual(events.status_code, 302)
+        self.assertEqual(events.headers["Location"], "/club#events")
+        membership = self.client.get("/membership")
+        self.assertEqual(membership.status_code, 302)
+        self.assertEqual(membership.headers["Location"], "/club#join")
+
+    def test_marketplace_posting_requires_a_signed_in_member(self):
+        response = self.client.post("/marketplace/listings")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/account/login")
+
+    def test_member_can_publish_cpm2_listing_with_explicit_public_email_consent(self):
+        self.signup(email="driver@example.com")
+        self.login(email="driver@example.com")
+        csrf = self.csrf_token("/marketplace")
+
+        response = self.client.post(
+            "/marketplace/listings",
+            data={
+                "csrf_token": csrf,
+                "title": "Skyline GT-R street build",
+                "description": "RWD swap, tuned suspension, clean condition.",
+                "country": "Philippines",
+                "currency": "PHP",
+                "price_amount": "12500.50",
+                "contact_email": "driver@example.com",
+                "publish_email": "on",
+            },
+            follow_redirects=True,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Your CPM 2 car listing is live.", response.data)
+        self.assertIn(b"Skyline GT-R street build", response.data)
+        self.assertIn(b"PHP", response.data)
+        self.assertIn(b"12,500.50", response.data)
+        self.assertIn(b"mailto:driver@example.com", response.data)
+        with site.get_db() as connection:
+            listing = connection.execute(
+                """
+                SELECT gamer_tag, country, currency, price_amount, contact_email
+                FROM marketplace_listings
+                """
+            ).fetchone()
+        self.assertEqual(listing["gamer_tag"], "smoke.driver")
+        self.assertEqual(listing["country"], "Philippines")
+        self.assertEqual(listing["currency"], "PHP")
+        self.assertEqual(listing["price_amount"], "12500.50")
+        self.assertEqual(listing["contact_email"], "driver@example.com")
+
+    def test_marketplace_does_not_publish_contact_email_without_consent(self):
+        self.signup(email="driver@example.com")
+        self.login(email="driver@example.com")
+        csrf = self.csrf_token("/marketplace")
+
+        response = self.client.post(
+            "/marketplace/listings",
+            data={
+                "csrf_token": csrf,
+                "title": "Skyline GT-R street build",
+                "description": "Street build with upgraded suspension.",
+                "country": "Philippines",
+                "currency": "PHP",
+                "price_amount": "12500",
+                "contact_email": "driver@example.com",
+            },
+            follow_redirects=True,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"Check the car name, description", response.data)
+        self.assertNotIn(b"Skyline GT-R street build", response.data)
+        with site.get_db() as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) AS count FROM marketplace_listings"
+            ).fetchone()["count"]
+        self.assertEqual(count, 0)
+
+    def test_marketplace_rejects_nonpositive_or_malformed_prices(self):
+        self.signup(email="driver@example.com")
+        self.login(email="driver@example.com")
+        csrf = self.csrf_token("/marketplace")
+
+        for price in ("0", "-10", "1e3"):
+            with self.subTest(price=price):
+                response = self.client.post(
+                    "/marketplace/listings",
+                    data={
+                        "csrf_token": csrf,
+                        "title": "Skyline GT-R street build",
+                        "description": "Street build with upgraded suspension.",
+                        "country": "Philippines",
+                        "currency": "PHP",
+                        "price_amount": price,
+                        "contact_email": "driver@example.com",
+                        "publish_email": "on",
+                    },
+                    follow_redirects=True,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(b"Check the car name, description", response.data)
+
+        with site.get_db() as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) AS count FROM marketplace_listings"
+            ).fetchone()["count"]
+        self.assertEqual(count, 0)
+
     def test_template_endpoints_and_static_assets_exist(self):
         template_directory = site.BASE_DIR / "templates"
         for template_path in template_directory.glob("*.html"):
@@ -341,6 +473,23 @@ class ClubAppTests(unittest.TestCase):
         return match.group(1).decode()
 
     def signup(self, email="driver@example.com", gamer_tag="smoke.driver"):
+        if email.casefold() == site.FOUNDER_EMAIL:
+            with site.get_db() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO users
+                        (user_email, gamer_tag, go_to_ride, password_hash)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        email.casefold(),
+                        gamer_tag,
+                        "Nissan Silvia S15",
+                        site.generate_password_hash("a-strong-password-123"),
+                    ),
+                )
+            return None
+
         token = self.csrf_token("/account/signup")
         with patch.object(site, "send_signup_email") as send_signup_email:
             response = self.client.post(
@@ -355,15 +504,6 @@ class ClubAppTests(unittest.TestCase):
                 },
             )
         self.assertEqual(response.status_code, 302)
-        if email.casefold() == site.FOUNDER_EMAIL:
-            send_signup_email.assert_called_once()
-            sent_args = send_signup_email.call_args.args
-            self.assertEqual(
-                sent_args[:3],
-                (email.lower(), gamer_tag, "Nissan Silvia S15"),
-            )
-            self.assertTrue(sent_args[3])
-            return sent_args[3]
         send_signup_email.assert_called_once_with(
             email.lower(), gamer_tag, "Nissan Silvia S15"
         )
@@ -377,18 +517,6 @@ class ClubAppTests(unittest.TestCase):
                 "csrf_token": token,
                 "email": email,
                 "password": "a-strong-password-123",
-            },
-        )
-        self.assertEqual(response.status_code, 302)
-
-    def verify_founder(self, verification_code):
-        token = self.csrf_token("/account/founder-verification")
-        response = self.client.post(
-            "/account/founder-verification",
-            data={
-                "csrf_token": token,
-                "verification_code": verification_code,
-                "action": "verify",
             },
         )
         self.assertEqual(response.status_code, 302)
@@ -524,6 +652,161 @@ class ClubAppTests(unittest.TestCase):
         with self.client.session_transaction() as browser_session:
             self.assertNotIn("user_email", browser_session)
 
+    def test_password_reset_requests_do_not_reveal_account_existence(self):
+        login_page = self.client.get("/account/login")
+        self.assertIn(
+            b'href="/account/password-reset">Forgot your password?</a>',
+            login_page.data,
+        )
+        self.signup(email="driver@example.com")
+        csrf = self.csrf_token("/account/password-reset")
+        request_data = {
+            "csrf_token": csrf,
+            "action": "request",
+            "email": "driver@example.com",
+        }
+
+        with patch.object(site, "send_password_reset_email") as send_reset:
+            existing = self.client.post(
+                "/account/password-reset",
+                data=request_data,
+                follow_redirects=True,
+            )
+            missing = self.client.post(
+                "/account/password-reset",
+                data={**request_data, "email": "missing@example.com"},
+                follow_redirects=True,
+            )
+
+        self.assertEqual(existing.status_code, 200)
+        self.assertEqual(missing.status_code, 200)
+        self.assertIn(
+            b"If an account exists for that email, a password reset code will be sent.",
+            existing.data,
+        )
+        self.assertIn(
+            b"If an account exists for that email, a password reset code will be sent.",
+            missing.data,
+        )
+        send_reset.assert_called_once()
+        self.assertEqual(
+            send_reset.call_args.args[0],
+            "driver@example.com",
+        )
+
+        reset_code = send_reset.call_args.args[1]
+        with site.get_db() as connection:
+            reset = connection.execute(
+                """
+                SELECT password_reset_token_hash, password_reset_expires_at
+                FROM users
+                WHERE user_email = ?
+                """,
+                ("driver@example.com",),
+            ).fetchone()
+        self.assertNotEqual(
+            reset["password_reset_token_hash"],
+            reset_code,
+        )
+        self.assertTrue(
+            site.secrets.compare_digest(
+                reset["password_reset_token_hash"],
+                site.hashlib.sha256(reset_code.encode("utf-8")).hexdigest(),
+            )
+        )
+        self.assertIsNotNone(reset["password_reset_expires_at"])
+
+    def test_password_reset_changes_password_and_revokes_existing_sessions(self):
+        self.signup(email="driver@example.com")
+        self.login(email="driver@example.com")
+
+        other_client = site.app.test_client()
+        login_page = other_client.get("/account/login")
+        other_csrf = re.search(
+            rb'name="csrf_token" value="([^"]+)"',
+            login_page.data,
+        ).group(1).decode()
+        other_login = other_client.post(
+            "/account/login",
+            data={
+                "csrf_token": other_csrf,
+                "email": "driver@example.com",
+                "password": "a-strong-password-123",
+            },
+        )
+        self.assertEqual(other_login.status_code, 302)
+        with other_client.session_transaction() as old_session:
+            old_api_csrf = old_session["csrf_token"]
+
+        reset_csrf = self.csrf_token("/account/password-reset")
+        with patch.object(site, "send_password_reset_email") as send_reset:
+            requested = self.client.post(
+                "/account/password-reset",
+                data={
+                    "csrf_token": reset_csrf,
+                    "action": "request",
+                    "email": "driver@example.com",
+                },
+            )
+        self.assertEqual(requested.status_code, 302)
+        reset_code = send_reset.call_args.args[1]
+
+        invalid_code = self.client.post(
+            "/account/password-reset",
+            data={
+                "csrf_token": reset_csrf,
+                "action": "reset",
+                "email": "driver@example.com",
+                "reset_code": "incorrect-reset-code",
+                "new_password": "a-new-strong-password-456",
+                "confirm_password": "a-new-strong-password-456",
+            },
+        )
+        self.assertEqual(invalid_code.status_code, 302)
+
+        completed = self.client.post(
+            "/account/password-reset",
+            data={
+                "csrf_token": reset_csrf,
+                "action": "reset",
+                "email": "driver@example.com",
+                "reset_code": reset_code,
+                "new_password": "a-new-strong-password-456",
+                "confirm_password": "a-new-strong-password-456",
+            },
+        )
+        self.assertEqual(completed.status_code, 302)
+        self.assertEqual(completed.headers["Location"], "/account/login")
+        with self.client.session_transaction() as browser_session:
+            self.assertNotIn("member_account_id", browser_session)
+
+        expired_session = other_client.post(
+            "/api/apply",
+            json={},
+            headers={"X-CSRF-Token": old_api_csrf},
+        )
+        self.assertEqual(expired_session.status_code, 401)
+
+        login_csrf = self.csrf_token("/account/login")
+        old_password = self.client.post(
+            "/api/signin",
+            json={
+                "email": "driver@example.com",
+                "password": "a-strong-password-123",
+            },
+            headers={"X-CSRF-Token": login_csrf},
+        )
+        self.assertEqual(old_password.status_code, 401)
+        new_password = self.client.post(
+            "/api/signin",
+            json={
+                "email": "driver@example.com",
+                "password": "a-new-strong-password-456",
+            },
+            headers={"X-CSRF-Token": login_csrf},
+        )
+        self.assertEqual(new_password.status_code, 200)
+
     def test_api_signup_rejects_bad_email_short_password_and_mismatch(self):
         token = self.csrf_token("/account/signup")
         headers = {"X-CSRF-Token": token}
@@ -645,7 +928,8 @@ class ClubAppTests(unittest.TestCase):
                 founder = connection.execute(
                     """
                     SELECT user_email, gamer_tag, go_to_ride,
-                           verified_at, verification_token_hash
+                           verified_at, verification_token_hash,
+                           password_reset_token_hash, session_version
                     FROM users
                     WHERE user_email = ?
                     """,
@@ -656,6 +940,8 @@ class ClubAppTests(unittest.TestCase):
             self.assertEqual(founder["go_to_ride"], "Nissan Silvia S15")
             self.assertIsNone(founder["verified_at"])
             self.assertIsNone(founder["verification_token_hash"])
+            self.assertIsNone(founder["password_reset_token_hash"])
+            self.assertEqual(founder["session_version"], 0)
         finally:
             site.DATABASE = test_database
 
@@ -815,12 +1101,11 @@ class ClubAppTests(unittest.TestCase):
         self.assertIn(b"1 DRIVER GOING", self.client.get("/club").data)
 
     def test_founder_can_create_edit_and_delete_montage_event(self):
-        verification_code = self.signup(
+        self.signup(
             email="Skyred.AJ@gmail.com",
             gamer_tag="skyred.founder",
         )
         self.login(email="SKYRED.AJ@GMAIL.COM")
-        self.verify_founder(verification_code)
 
         page = self.client.get("/club")
         self.assertIn(b"FOUNDER MODE", page.data)
@@ -891,12 +1176,11 @@ class ClubAppTests(unittest.TestCase):
             self.assertEqual(response.status_code, 403)
 
     def test_founder_event_api_rejects_invalid_data_and_missing_csrf(self):
-        verification_code = self.signup(
+        self.signup(
             email="skyred.aj@gmail.com",
             gamer_tag="skyred.founder",
         )
         self.login(email="skyred.aj@gmail.com")
-        self.verify_founder(verification_code)
         payload = {
             "category": "OTHER",
             "icon": "↗",
@@ -918,8 +1202,8 @@ class ClubAppTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
-    def test_founder_privileges_require_verification_code(self):
-        verification_code = self.signup(
+    def test_founder_controls_are_available_after_normal_signin(self):
+        self.signup(
             email="skyred.aj@gmail.com",
             gamer_tag="skyred.founder",
         )
@@ -930,13 +1214,12 @@ class ClubAppTests(unittest.TestCase):
             self.assertEqual(browser_session["go_to_ride"], "Nissan Silvia S15")
             self.assertTrue(browser_session["is_founder"])
         page = self.client.get("/club")
-        self.assertIn(b"VERIFY FOUNDER EMAIL", page.data)
-        self.assertNotIn(b"FOUNDER MODE", page.data)
-        self.assertNotIn(b"data-event-add", page.data)
+        self.assertIn(b"FOUNDER MODE", page.data)
+        self.assertIn(b"data-event-add", page.data)
 
         with self.client.session_transaction() as browser_session:
             csrf_token = browser_session["csrf_token"]
-        denied = self.client.post(
+        created = self.client.post(
             "/api/events",
             json={
                 "category": "DRIVE",
@@ -945,24 +1228,34 @@ class ClubAppTests(unittest.TestCase):
                 "time": "20:30",
                 "title": "Should not be created",
                 "location": "Lobby",
-                "description": "Unverified account.",
+                "description": "Founder account.",
             },
             headers={"X-CSRF-Token": csrf_token},
         )
-        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(created.status_code, 201)
 
-        form_token = self.csrf_token("/account/founder-verification")
-        invalid = self.client.post(
-            "/account/founder-verification",
-            data={
-                "csrf_token": form_token,
-                "verification_code": "incorrect-code",
-                "action": "verify",
+    def test_public_signup_cannot_claim_the_reserved_founder_email(self):
+        csrf = self.csrf_token("/account/signup")
+        response = self.client.post(
+            "/api/signup",
+            json={
+                "email": site.FOUNDER_EMAIL,
+                "gamer_tag": "claimed.founder",
+                "go_to_ride": "Nissan Silvia S15",
+                "password": "a-strong-password-123",
+                "confirm_password": "a-strong-password-123",
             },
+            headers={"X-CSRF-Token": csrf},
         )
-        self.assertEqual(invalid.status_code, 302)
-        self.verify_founder(verification_code)
-        self.assertIn(b"FOUNDER MODE", self.client.get("/club").data)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("reserved", response.json["error"])
+        with site.get_db() as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) AS count FROM users WHERE user_email = ?",
+                (site.FOUNDER_EMAIL,),
+            ).fetchone()["count"]
+        self.assertEqual(count, 0)
 
     def test_application_is_saved_before_email_attempt_and_smtp_error_is_hidden(self):
         self.signup()
@@ -1176,55 +1469,27 @@ class ClubAppTests(unittest.TestCase):
         ):
             self.assertIn(field, message.get_content())
 
-    def test_founder_verification_email_contains_code_and_targets_founder_inbox(self):
+    def test_password_reset_email_targets_the_account_inbox(self):
         with patch.object(site, "send_gmail_message") as send_gmail_message:
-            site.send_founder_verification_email("one-time-verification-code")
+            site.send_password_reset_email(
+                "driver@example.com",
+                "one-time-reset-code",
+            )
 
         message = send_gmail_message.call_args.args[0]
-        self.assertEqual(message["To"], site.FOUNDER_EMAIL)
-        self.assertIn("one-time-verification-code", message.get_content())
+        self.assertEqual(message["To"], "driver@example.com")
+        self.assertIn("one-time-reset-code", message.get_content())
         self.assertIn("expires in 15 minutes", message.get_content())
 
-    def test_founder_can_resend_code_and_old_code_stops_working(self):
-        first_code = self.signup(
-            email="skyred.aj@gmail.com",
-            gamer_tag="skyred.founder",
+    def test_founder_verification_endpoints_are_removed(self):
+        self.assertEqual(
+            self.client.get("/account/founder-verification").status_code,
+            404,
         )
-        self.login(email="skyred.aj@gmail.com")
-        with site.get_db() as connection:
-            connection.execute(
-                """
-                UPDATE users
-                SET verification_sent_at = datetime('now', '-2 minutes')
-                WHERE user_email = ?
-                """,
-                (site.FOUNDER_EMAIL,),
-            )
-
-        csrf = self.csrf_token("/account/founder-verification")
-        with patch.object(
-            site, "send_founder_verification_email"
-        ) as send_verification:
-            resent = self.client.post(
-                "/account/founder-verification",
-                data={"csrf_token": csrf, "action": "resend"},
-            )
-        self.assertEqual(resent.status_code, 302)
-        send_verification.assert_called_once()
-        second_code = send_verification.call_args.args[0]
-        self.assertNotEqual(first_code, second_code)
-
-        invalid = self.client.post(
-            "/account/founder-verification",
-            data={
-                "csrf_token": csrf,
-                "verification_code": first_code,
-                "action": "verify",
-            },
+        self.assertEqual(
+            self.client.post("/account/founder-verification").status_code,
+            404,
         )
-        self.assertEqual(invalid.status_code, 302)
-        self.verify_founder(second_code)
-        self.assertIn(b"FOUNDER MODE", self.client.get("/club").data)
 
     def test_application_validation_and_rate_limit(self):
         self.signup()
