@@ -173,12 +173,50 @@ class ClubAppTests(unittest.TestCase):
         self.assertEqual(prefixed_api.status_code, 200)
         self.assertEqual(len(prefixed_api.json), len(site.EVENTS))
 
+        trailing_api = self.client.get("/api/events/")
+        self.assertEqual(trailing_api.status_code, 200)
+        self.assertEqual(len(trailing_api.json), len(site.EVENTS))
+        self.assertEqual(self.client.get("/account/login/").status_code, 200)
+        self.assertEqual(self.client.get("/healthz/").status_code, 200)
+
+        rewritten_static = self.client.get(
+            "/api/index?__vercel_original_path=%2Fstatic%2Fstyles.css"
+        )
+        self.assertEqual(rewritten_static.status_code, 200)
+        self.assertIn(b"#f1f2f5", rewritten_static.data)
+        rewritten_static.close()
+
+        for favicon_path in ("/favicon.ico", "/favicon.png", "/favicon.svg"):
+            with self.subTest(favicon_path=favicon_path):
+                favicon = self.client.get(favicon_path, follow_redirects=True)
+                self.assertEqual(favicon.status_code, 200)
+                self.assertEqual(favicon.mimetype, "image/svg+xml")
+                favicon.close()
+
+        self.assertEqual(
+            self.client.get("/api/index", follow_redirects=True).status_code,
+            200,
+        )
+
         rewritten_root = self.client.get(
             "/api/index?__vercel_original_path=%2F",
             follow_redirects=True,
         )
         self.assertEqual(rewritten_root.status_code, 200)
         self.assertIn(b"SIGN IN", rewritten_root.data)
+
+    def test_every_flask_route_matches_with_a_trailing_slash(self):
+        adapter = site.app.url_map.bind("example.test")
+        for rule in site.app.url_map.iter_rules():
+            values = {name: "route-test" for name in rule.arguments}
+            _, path = rule.build(values)
+            if path != "/":
+                path = path.rstrip("/") + "/"
+
+            for method in rule.methods - {"HEAD", "OPTIONS"}:
+                with self.subTest(path=path, method=method):
+                    endpoint, _ = adapter.match(path, method=method)
+                    self.assertEqual(endpoint, rule.endpoint)
 
     def test_vercel_sqlite_default_uses_tmp_without_import_initialization(self):
         entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"

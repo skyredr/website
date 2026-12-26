@@ -11,7 +11,7 @@
       "destination": "/api/index?__vercel_original_path=/"
     },
     {
-      "source": "/:path((?!api/index/?$|static(?:/|$)).*)",
+      "source": "/:path((?!api/index/?$).*)",
       "destination": "/api/index?__vercel_original_path=/:path*"
     }
   ]

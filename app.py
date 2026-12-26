@@ -71,6 +71,7 @@ app = Flask(
     static_folder=str(BASE_DIR / "static"),
     template_folder=str(BASE_DIR / "templates"),
 )
+app.url_map.strict_slashes = False
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
 secret_key = os.environ.get("SECRET_KEY", "").strip()
 if ON_VERCEL and not secret_key:
@@ -1223,6 +1224,13 @@ def api_apply():
 @app.get("/")
 def auth_home():
     return redirect(url_for("home"))
+
+
+@app.get("/favicon.ico")
+@app.get("/favicon.png")
+@app.get("/favicon.svg")
+def favicon():
+    return redirect(url_for("static", filename="favicon.svg"))
 
 
 @app.get("/healthz")

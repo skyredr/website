@@ -38,7 +38,7 @@ class VercelRewritePathMiddleware:
 
         path_info = environ.get("PATH_INFO", "")
         function_prefix = "/api/index"
-        if path_info == function_prefix:
+        if path_info.rstrip("/") == function_prefix:
             environ["PATH_INFO"] = "/"
         elif path_info.startswith(function_prefix + "/"):
             environ["PATH_INFO"] = path_info[len(function_prefix) :]
