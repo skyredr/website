@@ -473,36 +473,24 @@ class ClubAppTests(unittest.TestCase):
         return match.group(1).decode()
 
     def signup(self, email="driver@example.com", gamer_tag="smoke.driver"):
-        if email.casefold() == site.FOUNDER_EMAIL:
-            with site.get_db() as connection:
-                connection.execute(
-                    """
-                    INSERT INTO users
-                        (user_email, gamer_tag, go_to_ride, password_hash)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (
-                        email.casefold(),
-                        gamer_tag,
-                        "Nissan Silvia S15",
-                        site.generate_password_hash("a-strong-password-123"),
-                    ),
-                )
-            return None
-
         token = self.csrf_token("/account/signup")
+        data = {
+            "csrf_token": token,
+            "email": email,
+            "gamer_tag": gamer_tag,
+            "go_to_ride": "Nissan Silvia S15",
+            "password": "a-strong-password-123",
+            "confirm_password": "a-strong-password-123",
+        }
+        if email.casefold() == site.FOUNDER_EMAIL:
+            data["founder_setup_token"] = "test-founder-setup-token"
         with patch.object(site, "send_signup_email") as send_signup_email:
-            response = self.client.post(
-                "/account/signup",
-                data={
-                    "csrf_token": token,
-                    "email": email,
-                    "gamer_tag": gamer_tag,
-                    "go_to_ride": "Nissan Silvia S15",
-                    "password": "a-strong-password-123",
-                    "confirm_password": "a-strong-password-123",
-                },
-            )
+            with patch.object(
+                site,
+                "FOUNDER_SETUP_TOKEN",
+                "test-founder-setup-token",
+            ):
+                response = self.client.post("/account/signup", data=data)
         self.assertEqual(response.status_code, 302)
         send_signup_email.assert_called_once_with(
             email.lower(), gamer_tag, "Nissan Silvia S15"
@@ -1234,28 +1222,56 @@ class ClubAppTests(unittest.TestCase):
         )
         self.assertEqual(created.status_code, 201)
 
-    def test_public_signup_cannot_claim_the_reserved_founder_email(self):
+    def test_founder_signup_requires_private_setup_token_and_consumes_it(self):
+        signup_page = self.client.get("/account/signup")
+        self.assertIn(b'name="founder_setup_token"', signup_page.data)
         csrf = self.csrf_token("/account/signup")
-        response = self.client.post(
-            "/api/signup",
-            json={
-                "email": site.FOUNDER_EMAIL,
-                "gamer_tag": "claimed.founder",
-                "go_to_ride": "Nissan Silvia S15",
-                "password": "a-strong-password-123",
-                "confirm_password": "a-strong-password-123",
-            },
-            headers={"X-CSRF-Token": csrf},
-        )
+        payload = {
+            "email": site.FOUNDER_EMAIL,
+            "gamer_tag": "claimed.founder",
+            "go_to_ride": "Nissan Silvia S15",
+            "password": "a-strong-password-123",
+            "confirm_password": "a-strong-password-123",
+        }
+        headers = {"X-CSRF-Token": csrf}
+        with patch.object(site, "FOUNDER_SETUP_TOKEN", ""):
+            disabled = self.client.post(
+                "/api/signup",
+                json=payload,
+                headers=headers,
+            )
+        self.assertEqual(disabled.status_code, 503)
+        self.assertIn("FOUNDER_SETUP_TOKEN", disabled.json["error"])
 
-        self.assertEqual(response.status_code, 409)
-        self.assertIn("reserved", response.json["error"])
+        with patch.object(site, "FOUNDER_SETUP_TOKEN", "private-setup-token"):
+            missing_token = self.client.post(
+                "/api/signup",
+                json=payload,
+                headers=headers,
+            )
+            self.assertEqual(missing_token.status_code, 403)
+            self.assertIn("setup token", missing_token.json["error"])
+
+            with patch.object(site, "send_signup_email"):
+                created = self.client.post(
+                    "/api/signup",
+                    json={
+                        **payload,
+                        "founder_setup_token": "private-setup-token",
+                    },
+                    headers=headers,
+                )
+        self.assertEqual(created.status_code, 201)
+        self.assertFalse(created.json["verification_required"])
+        self.login(email=site.FOUNDER_EMAIL)
+        self.assertIn(b"FOUNDER MODE", self.client.get("/club").data)
+
         with site.get_db() as connection:
-            count = connection.execute(
-                "SELECT COUNT(*) AS count FROM users WHERE user_email = ?",
-                (site.FOUNDER_EMAIL,),
-            ).fetchone()["count"]
-        self.assertEqual(count, 0)
+            marker = connection.execute(
+                "SELECT value FROM app_metadata WHERE key = ?",
+                ("founder_account_bootstrapped_v1",),
+            ).fetchone()
+        self.assertEqual(marker["value"], "1")
 
     def test_application_is_saved_before_email_attempt_and_smtp_error_is_hidden(self):
         self.signup()

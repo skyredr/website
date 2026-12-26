@@ -49,6 +49,7 @@ FOUNDER_EMAIL = (
     os.environ.get("FOUNDER_EMAIL", "skyred.aj@gmail.com").strip().casefold()
     or "skyred.aj@gmail.com"
 )
+FOUNDER_SETUP_TOKEN = os.environ.get("FOUNDER_SETUP_TOKEN", "").strip()
 SMTP_SENDER_EMAIL = (
     os.environ.get("SMTP_SENDER_EMAIL", FOUNDER_EMAIL).strip() or FOUNDER_EMAIL
 )
@@ -1665,9 +1666,17 @@ def process_signup(api_request):
     go_to_ride = payload.get("go_to_ride", payload.get("favorite_car", ""))
     password = payload.get("password", "")
     confirm_password = payload.get("confirm_password", "")
+    founder_setup_token = payload.get("founder_setup_token", "")
     if not all(
         isinstance(value, str)
-        for value in (email, gamer_tag, go_to_ride, password, confirm_password)
+        for value in (
+            email,
+            gamer_tag,
+            go_to_ride,
+            password,
+            confirm_password,
+            founder_setup_token,
+        )
     ):
         error = "Complete every signup field using text values."
         if api_request:
@@ -1678,6 +1687,7 @@ def process_signup(api_request):
     email = email.strip().casefold()
     gamer_tag = gamer_tag.strip()
     go_to_ride = go_to_ride.strip()
+    founder_setup_token = founder_setup_token.strip()
 
     def reject(message, status=400, endpoint="account_signup_page"):
         if api_request:
@@ -1702,13 +1712,6 @@ def process_signup(api_request):
             "Passwords must match and contain at least 12 characters."
         )
 
-    if email == FOUNDER_EMAIL:
-        return reject(
-            "The founder email is reserved. Sign in to the existing founder account.",
-            409,
-            "account_login_page",
-        )
-
     with get_db() as connection:
         existing_email = connection.execute(
             "SELECT 1 FROM users WHERE LOWER(user_email) = LOWER(?)",
@@ -1730,11 +1733,38 @@ def process_signup(api_request):
             409,
             "account_login_page",
         )
+    if email == FOUNDER_EMAIL:
+        if ON_VERCEL and not USE_POSTGRES:
+            return reject(
+                "Founder signup needs a persistent PostgreSQL DATABASE_URL in Vercel.",
+                503,
+            )
+        if not FOUNDER_SETUP_TOKEN:
+            return reject(
+                "Founder signup is disabled until FOUNDER_SETUP_TOKEN is configured.",
+                503,
+            )
+        if not founder_setup_token or not secrets.compare_digest(
+            founder_setup_token,
+            FOUNDER_SETUP_TOKEN,
+        ):
+            return reject("A valid founder setup token is required.", 403)
     if existing_gamer_tag:
         return reject("That gamer tag is already in use. Choose another tag.", 409)
 
     try:
         with get_db() as connection:
+            if email == FOUNDER_EMAIL:
+                bootstrap = connection.execute(
+                    "SELECT 1 FROM app_metadata WHERE key = ?",
+                    ("founder_account_bootstrapped_v1",),
+                ).fetchone()
+                if bootstrap is not None:
+                    return reject(
+                        "The founder account has already been created. Sign in or reset its password.",
+                        409,
+                        "account_login_page",
+                    )
             connection.execute(
                 """
                 INSERT INTO users
@@ -1748,6 +1778,15 @@ def process_signup(api_request):
                     generate_password_hash(password),
                 ),
             )
+            if email == FOUNDER_EMAIL:
+                connection.execute(
+                    """
+                    INSERT INTO app_metadata (key, value)
+                    VALUES (?, ?)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    ("founder_account_bootstrapped_v1", "1"),
+                )
     except DATABASE_INTEGRITY_ERROR_TYPES:
         return reject("That email or gamer tag is already registered.", 409)
 
