@@ -26,14 +26,6 @@ class VercelRewritePathMiddleware:
             environ.get("QUERY_STRING", ""),
             keep_blank_values=True,
         )
-        remaining_query_items = []
-        original_path = None
-        for key, value in query_items:
-            if key == "__vercel_original_path":
-                original_path = value
-            else:
-                remaining_query_items.append((key, value))
-
         function_prefix = "/api/index"
         path_info = environ.get("PATH_INFO", "")
         script_name = environ.get("SCRIPT_NAME", "")
@@ -42,11 +34,29 @@ class VercelRewritePathMiddleware:
             if script_name
             else path_info
         )
-
-        if original_path is None and (
-            combined_path.rstrip("/") == function_prefix
+        is_function_request = (
+            path_info.rstrip("/") == function_prefix
+            or path_info.startswith(function_prefix + "/")
+            or combined_path.rstrip("/") == function_prefix
             or combined_path.startswith(function_prefix + "/")
-        ):
+        )
+        original_paths = [
+            value
+            for key, value in query_items
+            if key == "__vercel_original_path"
+        ]
+        original_path = (
+            original_paths[-1]
+            if is_function_request and original_paths
+            else None
+        )
+        remaining_query_items = [
+            (key, value)
+            for key, value in query_items
+            if not (is_function_request and key == "__vercel_original_path")
+        ]
+
+        if original_path is None and is_function_request:
             fallback_path = next(
                 (value for key, value in query_items if key == "path"),
                 None,

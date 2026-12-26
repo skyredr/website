@@ -186,6 +186,20 @@ class ClubAppTests(unittest.TestCase):
         self.assertIn(b"#f1f2f5", rewritten_static.data)
         rewritten_static.close()
 
+        rewritten_favicon = self.client.get(
+            "/api/index?__vercel_original_path=%2Ffavicon.ico",
+            follow_redirects=True,
+        )
+        self.assertEqual(rewritten_favicon.status_code, 200)
+        self.assertEqual(rewritten_favicon.mimetype, "image/svg+xml")
+        rewritten_favicon.close()
+
+        api_with_original_path_query = self.client.get(
+            "/api/events?__vercel_original_path=%2F"
+        )
+        self.assertEqual(api_with_original_path_query.status_code, 200)
+        self.assertEqual(len(api_with_original_path_query.json), len(site.EVENTS))
+
         for favicon_path in ("/favicon.ico", "/favicon.png", "/favicon.svg"):
             with self.subTest(favicon_path=favicon_path):
                 favicon = self.client.get(favicon_path, follow_redirects=True)
@@ -201,7 +215,7 @@ class ClubAppTests(unittest.TestCase):
         rewritten_root = self.client.get(
             "/api/index?__vercel_original_path=%2F",
             follow_redirects=True,
-            environ_overrides={"SCRIPT_NAME": "/api/index"},
+            environ_overrides={"SCRIPT_NAME": "/deployment-prefix"},
         )
         self.assertEqual(rewritten_root.status_code, 200)
         self.assertIn(b"SIGN IN", rewritten_root.data)
