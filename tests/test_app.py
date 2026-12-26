@@ -1,5 +1,6 @@
 import os
 import re
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -157,6 +158,27 @@ class ClubAppTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("SECRET_KEY is missing", result.stderr)
             self.assertFalse(database_path.exists())
+
+    def test_vercel_rewrite_paths_reach_root_and_api_routes(self):
+        entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
+        runpy.run_path(str(entrypoint))
+
+        rewritten_api = self.client.get(
+            "/api/index?__vercel_original_path=%2Fapi%2Fevents"
+        )
+        self.assertEqual(rewritten_api.status_code, 200)
+        self.assertEqual(len(rewritten_api.json), len(site.EVENTS))
+
+        prefixed_api = self.client.get("/api/index/api/events")
+        self.assertEqual(prefixed_api.status_code, 200)
+        self.assertEqual(len(prefixed_api.json), len(site.EVENTS))
+
+        rewritten_root = self.client.get(
+            "/api/index?__vercel_original_path=%2F",
+            follow_redirects=True,
+        )
+        self.assertEqual(rewritten_root.status_code, 200)
+        self.assertIn(b"SIGN IN", rewritten_root.data)
 
     def test_vercel_sqlite_default_uses_tmp_without_import_initialization(self):
         entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
