@@ -32,7 +32,10 @@
     buttons.forEach((button) => {
       button.addEventListener("click", () => {
         theme = theme === "dark" ? "light" : "dark";
-        document.documentElement.dataset.theme = theme;
+        const root = document.documentElement;
+        root.classList.add("theme-transitioning");
+        root.dataset.theme = theme;
+        window.setTimeout(() => root.classList.remove("theme-transitioning"), 350);
         try {
           localStorage.setItem(storageKey, theme);
         } catch {

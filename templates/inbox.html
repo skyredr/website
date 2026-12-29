@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f6f8">
+  <meta name="description" content="Founder inbox for Midnight Suki Society join and RSVP requests.">
+  <title>Founder Inbox — Midnight Suki Society</title>
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
+  <script src="{{ url_for('static', filename='theme.js') }}"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,500;0,600;0,700;1,500;1,600;1,700&family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body class="inbox-page">
+  <header class="site-header">
+    <a class="brand" href="{{ url_for('home') }}" aria-label="Midnight Suki Society home">
+      <img class="brand-logo" src="{{ url_for('static', filename='midnight-suki-logo.jpeg') }}" alt="Midnight Suki Society">
+    </a>
+    {% with founder_account=true %}{% include "_primary_nav.html" %}{% endwith %}
+    <div class="account-nav">
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark mode" aria-pressed="false">DARK MODE</button>
+      <span class="founder-mode-badge">FOUNDER MODE</span>
+      <a class="header-join" href="{{ url_for('home') }}">BACK TO CLUB <span>↗</span></a>
+    </div>
+  </header>
+  <main class="inbox-main">
+    <div class="section-kicker"><span>FOUNDER TOOLS</span> / PRIVATE INBOX</div>
+    <div class="inbox-heading">
+      <div>
+        <h1>Joiners &amp; <span>RSVPs.</span></h1>
+        <p>Review submitted membership applications and meetup RSVP requests.</p>
+      </div>
+      <a class="button button-lime" href="{{ url_for('home', _anchor='events') }}">VIEW EVENTS <span>↗</span></a>
+    </div>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <div class="inbox-flashes" aria-live="polite">
+          {% for category, message in messages %}
+            <p class="flash flash-{{ category }}">{{ message }}</p>
+          {% endfor %}
+        </div>
+      {% endif %}
+    {% endwith %}
+
+    <form class="inbox-filters" method="get" action="{{ url_for('inbox') }}">
+      <label>STATUS
+        <select name="status">
+          {% for option in ("pending", "approved", "declined", "all") %}
+            <option value="{{ option }}" {% if status_filter == option %}selected{% endif %}>{{ option|upper }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>REQUEST TYPE
+        <select name="type">
+          <option value="" {% if not type_filter %}selected{% endif %}>ALL REQUESTS</option>
+          <option value="application" {% if type_filter == "application" %}selected{% endif %}>APPLICATIONS</option>
+          <option value="rsvp" {% if type_filter == "rsvp" %}selected{% endif %}>RSVPS</option>
+        </select>
+      </label>
+      <label>EVENT
+        <select name="event_id">
+          <option value="">ALL EVENTS</option>
+          {% for event in events %}
+            <option value="{{ event.id }}" {% if event_filter == event.id %}selected{% endif %}>{{ event.title }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button class="button button-lime" type="submit">FILTER <span>↗</span></button>
+    </form>
+
+    <p class="inbox-result-count" role="status">{{ requests|length }} {{ "REQUEST" if requests|length == 1 else "REQUESTS" }}</p>
+    {% if requests %}
+      <div class="inbox-list">
+        {% for item in requests %}
+          <article class="inbox-card">
+            <div class="inbox-card-heading">
+              <div>
+                <span class="inbox-type-badge">{{ "MEMBERSHIP APPLICATION" if item.type == "application" else "EVENT RSVP" }}</span>
+                <h2>{{ item.applicant_name if item.type == "application" else item.gamer_tag }}</h2>
+              </div>
+              <span class="inbox-status inbox-status-{{ item.status }}">{{ item.status|upper }}</span>
+            </div>
+            {% if item.type == "application" %}
+              <dl class="inbox-details">
+                <div><dt>PLAYER ACCOUNT</dt><dd>{{ item.account_gamer_tag or "—" }} · <a href="mailto:{{ item.applicant_email }}">{{ item.applicant_email }}</a></dd></div>
+                <div><dt>AGE / IN-GAME NAME</dt><dd>{{ item.age or "—" }} · {{ item.in_game_name or "—" }}</dd></div>
+                <div><dt>GO-TO RIDE</dt><dd>{{ item.go_to_ride or "—" }}</dd></div>
+                <div><dt>GC NICKNAME</dt><dd>{{ item.gc_nickname or "—" }}</dd></div>
+                <div><dt>ACTIVITY / SCHEDULE</dt><dd>{{ item.favorite_activity or "—" }} · {{ item.play_schedule or "—" }}</dd></div>
+                <div><dt>FACEBOOK</dt><dd>{% if item.facebook_profile_url %}<a href="{{ item.facebook_profile_url }}" target="_blank" rel="noopener noreferrer">{{ item.facebook_profile_url }}</a>{% else %}—{% endif %}</dd></div>
+                <div><dt>CONTACT / ID TYPE</dt><dd>{{ item.contact_number or "—" }} · {{ item.id_type or "—" }}</dd></div>
+                <div class="inbox-detail-wide"><dt>APPLICATION AGREEMENTS</dt><dd>
+                  Active player: {{ "Yes" if item.active_player_agreed else "No" if item.active_player_agreed is not none else "Not recorded" }} ·
+                  Respectful conduct: {{ "Yes" if item.respectful_conduct_agreed else "No" if item.respectful_conduct_agreed is not none else "Not recorded" }} ·
+                  Teamwork: {{ "Yes" if item.teamwork_agreed else "No" if item.teamwork_agreed is not none else "Not recorded" }} ·
+                  Group chat: {{ "Yes" if item.group_chat_agreed else "No" if item.group_chat_agreed is not none else "Not recorded" }} ·
+                  Main account: {{ "Yes" if item.main_account_confirmed else "No" if item.main_account_confirmed is not none else "Not recorded" }} ·
+                  ID presentation: {{ "Yes" if item.id_agreed else "No" if item.id_agreed is not none else "Not recorded" }} ·
+                  Club rules: {{ "Yes" if item.final_reminder_agreed else "No" if item.final_reminder_agreed is not none else "Not recorded" }}
+                </dd></div>
+                <div><dt>AGREED AT (UTC)</dt><dd>{{ item.agreement_timestamp or "Not recorded" }}</dd></div>
+                <div class="inbox-detail-wide"><dt>NOTES</dt><dd>{{ item.notes or "No additional notes." }}</dd></div>
+                <div><dt>SUBMITTED</dt><dd>{{ item.created_at }}</dd></div>
+              </dl>
+            {% else %}
+              <dl class="inbox-details">
+                <div><dt>EVENT</dt><dd>{{ item.event_title or "Event unavailable" }} · {{ item.event_date or "" }}</dd></div>
+                <div><dt>PLAYER</dt><dd>{{ item.gamer_tag }}{% if item.email %} · <a href="mailto:{{ item.email }}">{{ item.email }}</a>{% endif %}</dd></div>
+                <div><dt>GO-TO RIDE</dt><dd>{{ item.go_to_ride or "Not provided" }}</dd></div>
+                <div><dt>REQUESTED</dt><dd>{{ item.created_at }}</dd></div>
+              </dl>
+            {% endif %}
+            {% if item.status == "pending" %}
+              <div class="inbox-actions">
+                <form method="post" action="{{ url_for('update_inbox_request', request_type=item.type, request_id=item.id, action='approve') }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button class="button button-lime" type="submit">APPROVE <span>↗</span></button>
+                </form>
+                <form method="post" action="{{ url_for('update_inbox_request', request_type=item.type, request_id=item.id, action='decline') }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button class="inbox-decline-button" type="submit">DECLINE</button>
+                </form>
+              </div>
+            {% endif %}
+          </article>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="inbox-empty">
+        <span>✳</span>
+        <h2>No requests to show.</h2>
+        <p>New applications and event RSVPs will appear here.</p>
+      </div>
+    {% endif %}
+  </main>
+</body>
+</html>

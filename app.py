@@ -5,6 +5,7 @@ import secrets
 import smtplib
 import ssl
 import sqlite3
+import tempfile
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -15,7 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
-from flask import Flask, flash, g, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, abort, flash, g, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
 try:
@@ -43,6 +44,11 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 USE_POSTGRES = bool(DATABASE_URL)
 DEFAULT_DATABASE = Path("/tmp/club.db") if ON_VERCEL else BASE_DIR / "club.db"
 DATABASE = Path(os.environ.get("CLUB_DATABASE") or DEFAULT_DATABASE)
+if ON_VERCEL and not USE_POSTGRES:
+    configured_database = DATABASE.resolve()
+    project_root = BASE_DIR.resolve()
+    if configured_database == project_root or project_root in configured_database.parents:
+        DATABASE = Path(tempfile.gettempdir()) / "club.db"
 _DATABASE_INITIALIZATION_LOCK = threading.Lock()
 _initialized_database = None
 FOUNDER_EMAIL = (
@@ -434,7 +440,8 @@ def initialize_database():
                 final_reminder_agreed INTEGER,
                 agreement_timestamp TEXT,
                 account_gamer_tag TEXT,
-                go_to_ride TEXT
+                go_to_ride TEXT,
+                status TEXT NOT NULL DEFAULT 'pending'
             )
             """
         )
@@ -456,12 +463,21 @@ def initialize_database():
             "agreement_timestamp": "TEXT",
             "account_gamer_tag": "TEXT",
             "go_to_ride": "TEXT",
+            "status": "TEXT NOT NULL DEFAULT 'pending'",
         }
+        migrate_existing_applications = "status" not in application_columns
         for column, column_type in application_migrations.items():
             if column not in application_columns:
                 connection.execute(
                     f"ALTER TABLE applications ADD COLUMN {column} {column_type}"
                 )
+        if migrate_existing_applications:
+            connection.execute(
+                """
+                UPDATE applications SET status = 'approved'
+                WHERE email_sent_at IS NOT NULL
+                """
+            )
         connection.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_applications_account_created_at
@@ -495,11 +511,20 @@ def initialize_database():
                 id {id_column},
                 event_id TEXT NOT NULL,
                 gamer_tag {gamer_tag_value_column},
+                account_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL DEFAULT {timestamp_default},
                 UNIQUE(event_id, gamer_tag)
             )
             """
         )
+        rsvp_columns = table_columns(connection, "rsvps")
+        if "account_id" not in rsvp_columns:
+            connection.execute("ALTER TABLE rsvps ADD COLUMN account_id INTEGER")
+        if "status" not in rsvp_columns:
+            connection.execute(
+                "ALTER TABLE rsvps ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'"
+            )
         connection.execute(
             f"""
             CREATE TABLE IF NOT EXISTS marketplace_listings (
@@ -597,8 +622,8 @@ def initialize_database():
                 ).fetchall()
                 connection.executemany(
                     """
-                    INSERT INTO rsvps (event_id, gamer_tag, created_at)
-                    VALUES (?, ?, ?)
+                    INSERT INTO rsvps (event_id, gamer_tag, created_at, status)
+                    VALUES (?, ?, ?, 'approved')
                     ON CONFLICT DO NOTHING
                     """,
                     [
@@ -624,6 +649,12 @@ def initialize_database():
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_rsvps_event_id ON rsvps(event_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rsvps_status ON rsvps(status)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_applications_status ON applications(status)"
         )
         event_count = connection.execute(
             "SELECT COUNT(*) AS count FROM events"
@@ -679,6 +710,10 @@ def clear_member_session():
         session.pop(key, None)
 
 
+def is_founder_email(email):
+    return isinstance(email, str) and email.casefold() == FOUNDER_EMAIL
+
+
 def set_member_session(account):
     session.clear()
     sync_member_session(account)
@@ -691,7 +726,7 @@ def sync_member_session(account):
     session["member_email"] = account["email"]
     session["gamer_tag"] = account["gamer_tag"]
     session["go_to_ride"] = account["favorite_car"]
-    session["is_founder"] = account["email"].casefold() == FOUNDER_EMAIL
+    session["is_founder"] = is_founder_email(account["email"])
     session["session_version"] = account["session_version"]
 
 
@@ -751,7 +786,7 @@ def founder_required(view):
         ):
             clear_member_session()
             return jsonify(error="Founder access required."), 403
-        if account["email"].casefold() != FOUNDER_EMAIL:
+        if not is_founder_email(account["email"]):
             return jsonify(error="Founder access required."), 403
 
         sync_member_session(account)
@@ -1196,6 +1231,19 @@ def api_apply():
                 return jsonify(
                     error="Your account is already on the crew roster."
                 ), 409
+            existing_application = connection.execute(
+                """
+                SELECT status FROM applications
+                WHERE account_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (account_id,),
+            ).fetchone()
+            if existing_application and existing_application["status"] != "declined":
+                return jsonify(
+                    error="You already have an application under review or approved."
+                ), 409
             recent_submissions = connection.execute(
                 """
                 SELECT COUNT(*) AS count
@@ -1285,18 +1333,6 @@ def api_apply():
                         application_id,
                     ),
                 )
-                connection.execute(
-                    """
-                    INSERT INTO members (gamer_tag, favorite_car, account_id)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT DO NOTHING
-                    """,
-                    (
-                        application["in_game_name"],
-                        application["go_to_ride"],
-                        account_id,
-                    ),
-                )
         except DATABASE_ERROR_TYPES:
             app.logger.exception(
                 "Application %s was emailed, but its delivery status could not be saved.",
@@ -1322,7 +1358,7 @@ def api_apply():
 
 @app.get("/")
 def auth_home():
-    return redirect(url_for("home"))
+    return home()
 
 
 @app.get("/events")
@@ -1332,6 +1368,8 @@ def events_page():
 
 @app.get("/membership")
 def membership_page():
+    if session.get("is_founder"):
+        return redirect(url_for("inbox"))
     return redirect(url_for("home") + "#join")
 
 
@@ -1490,6 +1528,7 @@ def api_events():
             """
             SELECT event_id, COUNT(*) AS count
             FROM rsvps
+            WHERE status != 'declined'
             GROUP BY event_id
             """
         ).fetchall()
@@ -1598,6 +1637,7 @@ def home():
             """
             SELECT event_id, COUNT(*) AS count
             FROM rsvps
+            WHERE status != 'declined'
             GROUP BY event_id
             """
         ).fetchall()
@@ -1625,7 +1665,7 @@ def home():
     rsvp_counts = {row["event_id"]: row["count"] for row in rsvp_rows}
     founder_account = bool(
         member_account
-        and member_account["email"].casefold() == FOUNDER_EMAIL
+        and is_founder_email(member_account["email"])
     )
     return render_template(
         "index.html",
@@ -1640,6 +1680,179 @@ def home():
         founder_account=founder_account,
         event_categories=EVENT_CATEGORIES,
     )
+
+
+@app.get("/inbox")
+@member_required
+def inbox():
+    if not is_founder_email(g.member_account["email"]):
+        abort(403)
+
+    status = request.args.get("status", "pending")
+    request_type = request.args.get("type", "")
+    event_id = request.args.get("event_id", "")
+    if status not in ("pending", "approved", "declined", "all"):
+        abort(400)
+    if request_type not in ("", "application", "rsvp"):
+        abort(400)
+
+    applications = []
+    rsvps = []
+    with get_db() as connection:
+        if request_type in ("", "application") and not event_id:
+            application_filter = "" if status == "all" else " AND status = ?"
+            parameters = () if status == "all" else (status,)
+            applications = connection.execute(
+                f"""
+                SELECT id, status, created_at, applicant_name, age,
+                       applicant_email, account_gamer_tag, go_to_ride,
+                       in_game_name, gc_nickname, favorite_activity,
+                       play_schedule, notes, facebook_profile_url,
+                       contact_number, id_type, active_player_agreed,
+                       respectful_conduct_agreed, teamwork_agreed,
+                       group_chat_agreed, main_account_confirmed,
+                       id_agreed, final_reminder_agreed, agreement_timestamp
+                FROM applications
+                WHERE 1 = 1{application_filter}
+                ORDER BY created_at DESC, id DESC
+                """,
+                parameters,
+            ).fetchall()
+
+        if request_type in ("", "rsvp"):
+            filters = []
+            parameters = []
+            if status != "all":
+                filters.append("r.status = ?")
+                parameters.append(status)
+            if event_id:
+                filters.append("r.event_id = ?")
+                parameters.append(event_id)
+            where_clause = (
+                " WHERE " + " AND ".join(filters) if filters else ""
+            )
+            rsvps = connection.execute(
+                f"""
+                SELECT r.id, r.status, r.created_at, r.event_id, r.gamer_tag,
+                       e.title AS event_title, e.date AS event_date,
+                       COALESCE(
+                           (SELECT u.user_email FROM users u
+                            WHERE u.id = r.account_id
+                               OR LOWER(u.gamer_tag) = LOWER(r.gamer_tag)
+                            LIMIT 1), ''
+                       ) AS email,
+                       COALESCE(
+                           (SELECT u.go_to_ride FROM users u
+                            WHERE u.id = r.account_id
+                               OR LOWER(u.gamer_tag) = LOWER(r.gamer_tag)
+                            LIMIT 1),
+                           (SELECT m.favorite_car FROM members m
+                            WHERE m.account_id = r.account_id
+                               OR LOWER(m.gamer_tag) = LOWER(r.gamer_tag)
+                            LIMIT 1), ''
+                       ) AS go_to_ride
+                FROM rsvps r
+                LEFT JOIN events e ON e.id = r.event_id
+                {where_clause}
+                ORDER BY r.created_at DESC, r.id DESC
+                """,
+                tuple(parameters),
+            ).fetchall()
+
+    requests = [
+        {"type": "application", **dict(item)} for item in applications
+    ] + [{"type": "rsvp", **dict(item)} for item in rsvps]
+    requests.sort(
+        key=lambda item: (item["created_at"] or "", item["id"]),
+        reverse=True,
+    )
+    return render_template(
+        "inbox.html",
+        requests=requests,
+        status_filter=status,
+        type_filter=request_type,
+        event_filter=event_id,
+        events=get_events(),
+        csrf_token=csrf_token(),
+    )
+
+
+@app.post("/inbox/<request_type>/<request_id>/<action>")
+@member_required
+def update_inbox_request(request_type, request_id, action):
+    if not is_founder_email(g.member_account["email"]):
+        abort(403)
+    if not valid_csrf_token():
+        flash("Your review form expired. Reload the inbox and try again.", "error")
+        return redirect(url_for("inbox"))
+    if request_type not in ("application", "rsvp") or action not in (
+        "approve",
+        "decline",
+    ):
+        abort(404)
+    if not re.fullmatch(r"[1-9]\d*", request_id):
+        abort(404)
+    request_id = int(request_id)
+
+    table = "applications" if request_type == "application" else "rsvps"
+    with get_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        item = connection.execute(
+            f"SELECT id, status FROM {table} WHERE id = ?",
+            (request_id,),
+        ).fetchone()
+        if item is None:
+            abort(404)
+        if item["status"] != "pending":
+            flash("This request has already been reviewed.", "error")
+            return redirect(url_for("inbox", status="pending"))
+
+        if request_type == "application" and action == "approve":
+            application = connection.execute(
+                """
+                SELECT account_id, in_game_name, go_to_ride
+                FROM applications WHERE id = ?
+                """,
+                (request_id,),
+            ).fetchone()
+            existing_member = connection.execute(
+                """
+                SELECT account_id, gamer_tag FROM members
+                WHERE account_id = ? OR LOWER(gamer_tag) = LOWER(?)
+                """,
+                (application["account_id"], application["in_game_name"]),
+            ).fetchone()
+            if existing_member and (
+                existing_member["account_id"] != application["account_id"]
+                or existing_member["gamer_tag"].casefold()
+                != application["in_game_name"].casefold()
+            ):
+                flash(
+                    "This application conflicts with an existing roster entry.",
+                    "error",
+                )
+                return redirect(url_for("inbox", status="pending"))
+            if existing_member is None:
+                connection.execute(
+                    """
+                    INSERT INTO members (gamer_tag, favorite_car, account_id)
+                    VALUES (?, ?, ?)
+                    """,
+                    (
+                        application["in_game_name"],
+                        application["go_to_ride"],
+                        application["account_id"],
+                    ),
+                )
+
+        connection.execute(
+            f"UPDATE {table} SET status = ? WHERE id = ?",
+            ("approved" if action == "approve" else "declined", request_id),
+        )
+
+    result = "approved" if action == "approve" else "declined"
+    flash(f"The {request_type} request was {result}.", "success")
+    return redirect(url_for("inbox", status="pending", type=request_type))
 
 
 @app.get("/account/signup")
@@ -2096,21 +2309,29 @@ def rsvp():
     with get_db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         existing_rsvp = connection.execute(
-            "SELECT 1 FROM rsvps WHERE event_id = ? AND LOWER(gamer_tag) = LOWER(?)",
+            "SELECT status FROM rsvps WHERE event_id = ? AND LOWER(gamer_tag) = LOWER(?)",
             (event_id, gamer_tag),
         ).fetchone()
-        if existing_rsvp:
+        if existing_rsvp and existing_rsvp["status"] != "declined":
             connection.execute(
                 "DELETE FROM rsvps WHERE event_id = ? AND LOWER(gamer_tag) = LOWER(?)",
                 (event_id, gamer_tag),
             )
             flash("Your RSVP was removed.", "success")
         else:
+            if existing_rsvp:
+                connection.execute(
+                    "DELETE FROM rsvps WHERE event_id = ? AND LOWER(gamer_tag) = LOWER(?)",
+                    (event_id, gamer_tag),
+                )
             connection.execute(
-                "INSERT INTO rsvps (event_id, gamer_tag) VALUES (?, ?)",
-                (event_id, gamer_tag),
+                """
+                INSERT INTO rsvps (event_id, gamer_tag, account_id, status)
+                VALUES (?, ?, ?, 'pending')
+                """,
+                (event_id, gamer_tag, g.member_account["id"]),
             )
-            flash("RSVP saved. We'll see you there!", "success")
+            flash("RSVP request saved. We'll see you there!", "success")
     return redirect(url_for("home", _anchor="events"))
 
 

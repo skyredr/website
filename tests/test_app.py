@@ -465,6 +465,38 @@ class ClubAppTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_vercel_sqlite_override_never_writes_inside_the_repository(self):
+        entrypoint = Path(__file__).resolve().parents[1] / "api" / "index.py"
+        repository_database = Path(__file__).resolve().parents[1] / "vercel-read-only.db"
+        command = (
+            "import runpy, sys; from pathlib import Path; "
+            "runpy.run_path({!r}); "
+            "app = sys.modules['app']; "
+            "assert app.DATABASE == Path({!r}) / 'club.db'; "
+            "assert not Path({!r}).exists()"
+        ).format(
+            str(entrypoint),
+            os.environ.get("TEMP") or os.environ.get("TMP"),
+            str(repository_database),
+        )
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "VERCEL": "1",
+                "SECRET_KEY": "test-secret",
+                "DATABASE_URL": "",
+                "CLUB_DATABASE": str(repository_database),
+            }
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", command],
+            capture_output=True,
+            cwd=tempfile.gettempdir(),
+            env=environment,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def csrf_token(self, path):
         response = self.client.get(path)
         self.assertEqual(response.status_code, 200)
@@ -556,6 +588,9 @@ class ClubAppTests(unittest.TestCase):
 
         response = self.client.get("/club")
         self.assertEqual(response.status_code, 200)
+        root_response = self.client.get("/")
+        self.assertEqual(root_response.status_code, 200)
+        self.assertIn(b"Midnight Suki Society", root_response.data)
         self.assertIn(b"Midnight Mountain Run", response.data)
         self.assertIn(b"SIGN IN", response.data)
         self.assertIn(b"05</span> / CLUB APPLICATION", response.data)
@@ -1397,12 +1432,13 @@ class ClubAppTests(unittest.TestCase):
         with site.get_db() as connection:
             saved = connection.execute(
                 """
-                SELECT email_sent_at, age, facebook_profile_url, id_agreed,
+                SELECT email_sent_at, status, age, facebook_profile_url, id_agreed,
                        applicant_email, account_gamer_tag, go_to_ride
                 FROM applications
                 """
             ).fetchone()
             self.assertIsNotNone(saved["email_sent_at"])
+            self.assertEqual(saved["status"], "pending")
             self.assertEqual(saved["age"], 19)
             self.assertEqual(
                 saved["facebook_profile_url"],
@@ -1412,15 +1448,123 @@ class ClubAppTests(unittest.TestCase):
             self.assertEqual(saved["applicant_email"], "driver@example.com")
             self.assertEqual(saved["account_gamer_tag"], "smoke.driver")
             self.assertEqual(saved["go_to_ride"], "Nissan Silvia S15")
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM members").fetchone()[0],
+                0,
+            )
+
+    def test_founder_inbox_reviews_applications_and_rsvps(self):
+        unauthenticated = site.app.test_client()
+        self.assertEqual(unauthenticated.get("/inbox").status_code, 302)
+        self.signup()
+        self.login()
+        payload, headers = self.application_payload()
+        with patch.object(site, "send_application_email"):
+            application = self.client.post(
+                "/api/apply", json=payload, headers=headers
+            )
+        self.assertEqual(application.status_code, 200)
+
+        club_page = self.client.get("/club")
+        csrf_token = re.search(
+            rb'name="csrf_token" value="([^"]+)', club_page.data
+        ).group(1).decode()
+        rsvp = self.client.post(
+            "/rsvp",
+            data={
+                "csrf_token": csrf_token,
+                "event_id": "night-cruise",
+            },
+        )
+        self.assertEqual(rsvp.status_code, 302)
+        self.assertEqual(self.client.get("/inbox").status_code, 403)
+        with self.client.session_transaction() as browser_session:
+            member_csrf = browser_session["csrf_token"]
+        self.assertEqual(
+            self.client.post(
+                "/inbox/rsvp/1/approve",
+                data={"csrf_token": member_csrf},
+            ).status_code,
+            403,
+        )
+
+        founder_client = site.app.test_client()
+        signup_page = founder_client.get("/account/signup")
+        founder_csrf = re.search(
+            rb'name="csrf_token" value="([^"]+)', signup_page.data
+        ).group(1).decode()
+        with patch.object(site, "FOUNDER_SETUP_TOKEN", "private-test-token"):
+            with patch.object(site, "send_signup_email"):
+                created = founder_client.post(
+                    "/api/signup",
+                    json={
+                        "email": site.FOUNDER_EMAIL.upper(),
+                        "gamer_tag": "inbox.founder",
+                        "go_to_ride": "Nissan Silvia S15",
+                        "password": "a-strong-password-123",
+                        "confirm_password": "a-strong-password-123",
+                        "founder_setup_token": "private-test-token",
+                    },
+                    headers={"X-CSRF-Token": founder_csrf},
+                )
+        self.assertEqual(created.status_code, 201)
+
+        login_page = founder_client.get("/account/login")
+        founder_csrf = re.search(
+            rb'name="csrf_token" value="([^"]+)', login_page.data
+        ).group(1).decode()
+        login = founder_client.post(
+            "/api/signin",
+            json={
+                "email": site.FOUNDER_EMAIL,
+                "password": "a-strong-password-123",
+            },
+            headers={"X-CSRF-Token": founder_csrf},
+        )
+        self.assertEqual(login.status_code, 200)
+        inbox_response = founder_client.get("/inbox")
+        self.assertEqual(inbox_response.status_code, 200)
+        self.assertIn(b"MEMBERSHIP APPLICATION", inbox_response.data)
+        self.assertIn(b"EVENT RSVP", inbox_response.data)
+        self.assertIn(b"Sample Applicant", inbox_response.data)
+        self.assertIn(b"Nissan Silvia S15", inbox_response.data)
+
+        founder_page = founder_client.get("/club")
+        self.assertIn(b'href="/inbox">INBOX', founder_page.data)
+        self.assertNotIn(b"CLUB APPLICATION", founder_page.data)
+        founder_csrf = re.search(
+            rb'name="csrf_token" value="([^"]+)', inbox_response.data
+        ).group(1).decode()
+        with site.get_db() as connection:
+            application_id = connection.execute(
+                "SELECT id FROM applications"
+            ).fetchone()["id"]
+            rsvp_id = connection.execute("SELECT id FROM rsvps").fetchone()["id"]
+
+        approved = founder_client.post(
+            f"/inbox/application/{application_id}/approve",
+            data={"csrf_token": founder_csrf},
+        )
+        self.assertEqual(approved.status_code, 302)
+        declined = founder_client.post(
+            f"/inbox/rsvp/{rsvp_id}/decline",
+            data={"csrf_token": founder_csrf},
+        )
+        self.assertEqual(declined.status_code, 302)
+        with site.get_db() as connection:
             member = connection.execute(
                 "SELECT gamer_tag, favorite_car FROM members"
             ).fetchone()
-            self.assertEqual(member["gamer_tag"], "MSS • smoke.driver")
-            self.assertEqual(member["favorite_car"], "Nissan Silvia S15")
-            self.assertEqual(
-                connection.execute("SELECT COUNT(*) FROM members").fetchone()[0],
-                1,
-            )
+            application_status = connection.execute(
+                "SELECT status FROM applications"
+            ).fetchone()["status"]
+            rsvp_status = connection.execute(
+                "SELECT status FROM rsvps"
+            ).fetchone()["status"]
+        self.assertEqual(member["gamer_tag"], "MSS • smoke.driver")
+        self.assertEqual(member["favorite_car"], "Nissan Silvia S15")
+        self.assertEqual(application_status, "approved")
+        self.assertEqual(rsvp_status, "declined")
 
     def test_application_email_has_requested_headers_and_content(self):
         application = {
@@ -1536,6 +1680,10 @@ class ClubAppTests(unittest.TestCase):
                     ).status_code,
                     500,
                 )
+                with site.get_db() as connection:
+                    connection.execute(
+                        "UPDATE applications SET status = 'declined'"
+                    )
             limited = self.client.post(
                 "/api/apply", json=payload, headers=headers
             )

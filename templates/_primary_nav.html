@@ -3,4 +3,7 @@
   <a href="{{ url_for('marketplace_page') }}" {% if request.endpoint == "marketplace_page" %}aria-current="page"{% endif %}>MARKETPLACE</a>
   <a href="{{ url_for('events_page') }}">EVENTS</a>
   <a href="{{ url_for('membership_page') }}">MEMBERSHIP</a>
+  {% if session.get("is_founder") %}
+    <a href="{{ url_for('inbox') }}">INBOX</a>
+  {% endif %}
 </nav>
